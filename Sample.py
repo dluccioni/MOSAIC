@@ -911,7 +911,47 @@ class sample(logging):
                       ((positions[:, 1] - semi[1]) / semi[1]) ** 2 + \
                       ((positions[:, 2] - semi[2]) / semi[2]) ** 2
             mask = mask & (norm_sq <= 1.0)
+        fn = getattr(self, '_custom_shape_fn', None)
+        if fn is not None:
+            mask = mask & xp.asarray(fn(positions, xp), dtype=bool)
         return mask
+
+    def set_custom_displacement(self, disp_fn):
+        """
+        Displacement field applied to every generated site (single-crystal
+        generation), after the box/shape cut and the centering offset.
+
+        Args:
+            disp_fn: callable ``(positions, xp) -> (N, 3) displacement`` in
+                Angstrom.  ``positions`` is (N, 3) float32 in the sample
+                frame (box centred on ``offset``, before any stage
+                transform); ``xp`` is numpy or cupy, matching ``positions``.
+                None removes the field.  Atoms are moved, never removed, so
+                a displacement with a jump across a cut plane produces a
+                stacking fault / Volterra dislocation.
+        """
+        self._custom_disp_fn = disp_fn
+
+    def _apply_custom_displacement(self, positions, xp):
+        fn = getattr(self, '_custom_disp_fn', None)
+        if fn is None or positions.shape[0] == 0:
+            return positions
+        u = xp.asarray(fn(positions, xp), dtype=xp.float32)
+        return (positions + u).astype(xp.float32)
+
+    def set_custom_shape(self, mask_fn):
+        """
+        Extra site filter applied during single-crystal generation.
+
+        Args:
+            mask_fn: callable ``(positions, xp) -> bool array (N,)``.
+                ``positions`` is (N, 3) float32 in the [0, dimensions) sample
+                frame (box corner at the origin, before the centering
+                offset); ``xp`` is numpy or cupy, matching ``positions``.
+                None removes the filter.  Sites where it returns False are
+                dropped; the box (and ellipsoid, if set) test still applies.
+        """
+        self._custom_shape_fn = mask_fn
 
     def _get_chunk_atom_count(self, material, chunk_position, chunk_dimensions, use_gpu=False):
         """
@@ -3321,6 +3361,7 @@ class sample(logging):
                 # Filter and apply center/offset
                 atomic_positions_S = atomic_positions_S[mask, :]
                 atomic_positions_S += (offset_gpu - dim_half_gpu)
+                atomic_positions_S = self._apply_custom_displacement(atomic_positions_S, cp)
 
                 if return_on_gpu:
                     # Defer host copies; caller will handle mask/species tiling
@@ -3359,6 +3400,7 @@ class sample(logging):
         offset_np = self.offset.astype(np.float32)
         dim_half_np = (self.dimensions * 0.5).astype(np.float32)
         atomic_positions_S += (offset_np - dim_half_np)
+        atomic_positions_S = self._apply_custom_displacement(atomic_positions_S, np)
         return atomic_positions_S, atomic_species
 
     def generate_sample_single(
