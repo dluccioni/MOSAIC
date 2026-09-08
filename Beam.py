@@ -1670,6 +1670,10 @@ class beam(logging):
         n_pro      = int(getattr(self, "_kernel_n_pro", 8))
         pro_mode   = int(getattr(self, "_kernel_pro_mode", 1))
         stage_c    = int(bool(getattr(self, "_kernel_stage_c", False)))
+        # Stage C factors one species' amplitude out of the atom loop using
+        # channel 0 only; the multi-beam path needs per-channel factors.
+        if M_compile > 1:
+            stage_c = 0
         chunk_size = int(getattr(self, "_kernel_chunk_size", 128))
         unroll     = int(getattr(self, "_kernel_unroll", 4))
         maxreg     = getattr(self, "_kernel_maxreg", None)
@@ -2086,10 +2090,26 @@ class beam(logging):
                 float upx = ux, upy = uy, upz = uz;
                 float qx = tx, qy = ty, qz = tz;
 
+                // Lattice-phase factor of the chunk origin per channel.  Atom
+                // positions in the loop are offsets from r0, so channel m's
+                // exp(2 pi i g_m . r_a) = exp(2 pi i g_m . r0) exp(2 pi i g_m . d):
+                // without the origin factor each 128-atom chunk gets its own
+                // arbitrary phase and the m > 0 channel sums incoherently.
+                float sg_org[M_BEAMS_COMPILE], cg_org[M_BEAMS_COMPILE];
+                #pragma unroll
+                for (int m = 0; m < M_BEAMS_COMPILE; ++m) { sg_org[m] = 0.0f; cg_org[m] = 1.0f; }
+
                 if (apply_origin && valid_pixel) {
                     float ox = chunk_org[cidx*3 + 0];
                     float oy = chunk_org[cidx*3 + 1];
                     float oz = chunk_org[cidx*3 + 2];
+                    if (!g_all_zero) {
+                        #pragma unroll
+                        for (int m = 0; m < M_BEAMS_COMPILE; ++m) {
+                            sincos_2pi_dot_g_r(g_vecs_in[m*3+0], g_vecs_in[m*3+1], g_vecs_in[m*3+2],
+                                               ox, oy, oz, sg_org[m], cg_org[m]);
+                        }
+                    }
 
                     // R0 = |t| as a double-float
                     float tt_h, tt_l; df_dot3(tx,ty,tz, tx,ty,tz, tt_h, tt_l);
@@ -2268,6 +2288,8 @@ class beam(logging):
                                     : 0.0f;
 
                         const float* param_ptr = &s_params[j*11];
+                        float real_part, imag_part;
+#if M_BEAMS_COMPILE == 1
                         float f0v = get_f0_from_params(Q_val, param_ptr);
 
                         // Scattering factor, optionally minus the forward amplitude
@@ -2280,35 +2302,89 @@ class beam(logging):
                             s_tot.y -= (s_anm[j].y);
                         }
 
-                        // M-channel coherent sum with lattice-phase factors
-                        // (Eq. 13 of the dynamical-method plan).  M=1 with
-                        // g=0 is bit-identical to the single-amplitude path.
-                        float2 amp;
-                        if (g_all_zero) {
-                            // every g is zero: each channel contributes Eg exactly
-                            amp = s_amp_M[j * M_BEAMS_COMPILE + 0];
+                        float2 amp = s_amp_M[j];
+                        real_part = amp.x * s_tot.x - amp.y * s_tot.y;
+                        imag_part = amp.x * s_tot.y + amp.y * s_tot.x;
+#else
+                        // M-channel coherent sum (Eq. 13).  Channel m is the
+                        // envelope riding on carrier k_m = k_in + 2 pi g_m, so
+                        // its momentum transfer to this pixel is
+                        // Q_m = |k r_hat - k_m|, not the forward-channel Q.
+                        // f0, the polarization factor and the forward-removal
+                        // test are therefore evaluated per channel; forward
+                        // removal applies only to channel 0 (the only channel
+                        // with an incident wave to cancel against).  At a
+                        // Bragg pixel the m>0 channel has Q_m ~ 0 and carries
+                        // the refraction/absorption of the diffracted wave.
+                        real_part = 0.0f; imag_part = 0.0f;
+                        {
+                            const float rhx = dx * inv_r;
+                            const float rhy = dy * inv_r;
+                            const float rhz = dz * inv_r;
                             #pragma unroll
-                            for (int m = 1; m < M_BEAMS_COMPILE; ++m) {
-                                float2 Eg = s_amp_M[j * M_BEAMS_COMPILE + m];
-                                amp.x += Eg.x;
-                                amp.y += Eg.y;
+                            for (int m = 0; m < M_BEAMS_COMPILE; ++m) {
+                                const float gx = g_vecs_in[m*3 + 0];
+                                const float gy = g_vecs_in[m*3 + 1];
+                                const float gz = g_vecs_in[m*3 + 2];
+                                // 2 pi g_m in rad/m
+                                const float Gx = TWOPI_H * gx;
+                                const float Gy = TWOPI_H * gy;
+                                const float Gz = TWOPI_H * gz;
+                                // k_m = k x_hat + G_m
+                                const float kmx = k_global + Gx;
+                                const float kmy = Gy;
+                                const float kmz = Gz;
+                                // Q_m^2 = |k r_hat - k_m|^2
+                                const float qmx = k_global * rhx - kmx;
+                                const float qmy = k_global * rhy - kmy;
+                                const float qmz = k_global * rhz - kmz;
+                                float Qm2 = fmaf(qmz, qmz, fmaf(qmy, qmy, qmx * qmx));
+                                if (Qm2 < 0.0f) Qm2 = 0.0f;
+                                const float Q_m = sqrtf(Qm2);
+
+                                float2 s_m;
+                                s_m.x = get_f0_from_params(Q_m, param_ptr) + s_anm[j].x;
+                                s_m.y = s_anm[j].y;
+                                if (m == 0 && remove_forward && (Q_m < Q_cut)) {
+                                    s_m.x -= (s_f0z[j] + s_anm[j].x);
+                                    s_m.y -= (s_anm[j].y);
+                                }
+                                if (apply_polarization) {
+                                    // Unpolarized term uses the angle between
+                                    // this channel's carrier and the pixel
+                                    // direction; the p-term is the sigma
+                                    // component and is channel independent.
+                                    const float kmn = sqrtf(fmaf(kmz, kmz, fmaf(kmy, kmy, kmx * kmx)));
+                                    const float inv_kmn = (kmn > 0.0f) ? (1.0f / kmn) : 0.0f;
+                                    const float cm = (kmx * rhx + kmy * rhy + kmz * rhz) * inv_kmn;
+                                    const float cx_ = e_py * rhz - e_pz * rhy;
+                                    const float cy_ = e_pz * rhx - e_px * rhz;
+                                    const float cz_ = e_px * rhy - e_py * rhx;
+                                    const float s2_ = fmaf(cz_, cz_, fmaf(cy_, cy_, cx_ * cx_));
+                                    float P = fmaf(0.5f * (1.0f - p_pol), 1.0f + cm * cm,
+                                                   p_pol * s2_);
+                                    P = fminf(1.0f, fmaxf(0.0f, P));
+                                    const float sc = (P > 0.0f) ? (P * rsqrtf(P)) : 0.0f;
+                                    s_m.x *= sc; s_m.y *= sc;
+                                }
+
+                                float sg = 0.0f, cg = 1.0f;
+                                if (!g_all_zero) {
+                                    float sl, cl;
+                                    sincos_2pi_dot_g_r(gx, gy, gz, ax, ay, az, sl, cl);
+                                    // compose with the chunk-origin phasor
+                                    cg = cl * cg_org[m] - sl * sg_org[m];
+                                    sg = sl * cg_org[m] + cl * sg_org[m];
+                                }
+                                const float2 Eg = s_amp_M[j * M_BEAMS_COMPILE + m];
+                                // Eg * exp(+2 pi i g_m . r_a)
+                                const float er = Eg.x * cg - Eg.y * sg;
+                                const float ei = Eg.x * sg + Eg.y * cg;
+                                real_part += er * s_m.x - ei * s_m.y;
+                                imag_part += er * s_m.y + ei * s_m.x;
                             }
-                        } else {
-                        amp = make_float2(0.0f, 0.0f);
-                        #pragma unroll
-                        for (int m = 0; m < M_BEAMS_COMPILE; ++m) {
-                            float gx = g_vecs_in[m*3 + 0];
-                            float gy = g_vecs_in[m*3 + 1];
-                            float gz = g_vecs_in[m*3 + 2];
-                            float sg, cg;
-                            sincos_2pi_dot_g_r(gx, gy, gz, ax, ay, az, sg, cg);
-                            float2 Eg = s_amp_M[j * M_BEAMS_COMPILE + m];
-                            amp.x += Eg.x * cg - Eg.y * sg;
-                            amp.y += Eg.x * sg + Eg.y * cg;
                         }
-                        }
-                        float real_part = amp.x * s_tot.x - amp.y * s_tot.y;
-                        float imag_part = amp.x * s_tot.y + amp.y * s_tot.x;
+#endif
 
                         float delta_r;
                         #if GLOBAL_USE_SERIES
@@ -2321,7 +2397,10 @@ class beam(logging):
                                 delta_r = r_det;
                             }
                         #else
-                            delta_r = r_det - R0;
+                            // Rebased origin: the chunk phasor already holds
+                            // k (r0x + R0p - R0), so the per-atom remainder is
+                            // r_det - R0p, not r_det - R0.
+                            delta_r = r_det - R0p;
                         #endif
 
                         float s_rel, c_rel;
@@ -2331,6 +2410,7 @@ class beam(logging):
                         val.x = real_part * c_rel - imag_part * s_rel;
                         val.y = real_part * s_rel + imag_part * c_rel;
 
+#if M_BEAMS_COMPILE == 1
                         if (apply_polarization) {
                             // P = (1-p)(1+cos^2 2th)/2 + p(1-(e.r)^2), r the
                             // unit vector from this atom to the pixel.
@@ -2346,6 +2426,7 @@ class beam(logging):
                             float sc = (P > 0.0f) ? (P * rsqrtf(P)) : 0.0f;
                             val.x *= sc; val.y *= sc;
                         }
+#endif  // M_BEAMS_COMPILE == 1 (multi-beam folds P per channel above)
 
                         // Optional analyser
                         if (apply_analyser) {
@@ -2859,47 +2940,55 @@ class beam(logging):
 
     def _build_structure_factor_maps_gpu(self, sample, stage, slice_edges_A,
                                          beam_info, kernel_radius=0,
-                                         born_convention=False):
+                                         born_convention=False,
+                                         periodic=False):
         """
-        Build per-slice complex structure factor maps for each unique delta-g
+        Build per-slice complex structure-factor maps for each unique delta-g
         vector needed by the beam coupling matrix.
 
-        For M beams with reciprocal lattice vectors g_0, ..., g_{M-1}, the
-        coupling matrix element A_{ab} requires the susceptibility chi_{g_a - g_b}.
-        Atoms are deposited with complex phase factors
-        exp(-2*pi*i * delta_g . r_atom) weighted by f(|delta_g|) onto the beam
-        grid by TSC interpolation, once per unique delta_g.
+        For M beams with reciprocal lattice vectors g_0..g_{M-1}, coupling
+        element A_{ab} needs chi_{g_a - g_b}.  Every atom is deposited on the
+        transverse beam grid by TSC interpolation with complex weight
+        f(|delta_g|) * exp(-2*pi*i * delta_g . r_atom), once per unique
+        delta_g.  A map is therefore the slowly varying envelope coefficient
+        and the grid need not resolve atomic positions: a pitch of many
+        interatomic spacings averages many atoms per voxel and gives smooth
+        maps; a pitch below ~3 NN distances gives spiky (bimodal) maps.
+        f(|delta_g|) is the Waasmaier-Kirfel f0 at s = |delta_g| / 2
+        (delta_g crystallographic, 1/A, no 2 pi) plus f' + i f''.
 
-        Two normalization conventions:
+        Deposition runs on the GPU (cupyx.scatter_add); the atom phase is
+        formed in float64 so mm-scale positions keep sub-0.01 rad accuracy.
 
-        - ``born_convention=False`` (default, legacy column-integral form):
-          maps use prefactor ``r_e * lambda^2 / (2 * pi * du * dv)``, the form
-          ``_beam_coupling_step_gpu`` expects when the transmission propagator
-          is applied as ``exp(i * k * chi)`` with no explicit dz factor.
+        Normalization conventions:
 
-        - ``born_convention=True`` (Born/Authier voxel-density form):
-          per-slice maps use prefactor ``r_e * lambda^2 / (pi * du * dv * dz_k)``
-          where ``dz_k = slice_edges_A[k+1] - slice_edges_A[k]``.  Maps are
-          true voxel-density susceptibilities (Eq. 7 of the dynamical-method
-          plan).  The transmission propagator must then be applied with an
-          explicit dz factor: ``exp(i * k * chi * dz)``.
+        - ``born_convention=False`` (legacy column-integral form): prefactor
+          r_e * lambda^2 / (2 * pi * du * dv), paired with a transmission
+          step exp(i * k * chi) with no dz factor.
+
+        - ``born_convention=True`` (voxel-density form, Eq. 7): per-slice
+          prefactor r_e * lambda^2 / (pi * du * dv * dz_k); the transmission
+          step then carries the explicit dz.
 
         Args:
             sample: Chunked sample object.
             stage: Stage object with rotation and translation.
-            slice_edges_A: (n_slices+1,) array of depth edges in Angstrom.
+            slice_edges_A: (n_slices+1,) depth edges in Angstrom.
             beam_info: List of beam descriptors from _auto_select_beams.
             kernel_radius: Gaussian blur radius in pixels (0 = off).
-            born_convention: Use the corrected per-slice voxel-density
-                normalization.
+            born_convention: Use the per-slice voxel-density normalization.
+            periodic: Wrap TSC taps modulo the grid (periodic transverse
+                cell) instead of dropping taps that fall off the grid.
 
         Returns:
-            dict: Maps (a, b) tuples to lists of n_slices complex64 NumPy
-                arrays, each of shape (NyB, NzB).
+            dict: (a, b) -> list of n_slices complex64 NumPy arrays (NyB, NzB).
         """
+        if cp is None:
+            raise RuntimeError("CuPy is required for _build_structure_factor_maps_gpu.")
+        import cupyx
+
         M = len(beam_info)
         nS = int(len(slice_edges_A) - 1)
-
         r_e_A = 2.81794092e-5
         lam_A = float(self._wavelength) * 1e10
         two_pi = 2.0 * np.pi
@@ -2907,41 +2996,73 @@ class beam(logging):
         du, dv = float(self._beam_du), float(self._beam_dv)
         NyB, NzB = int(self._beam_Ny), int(self._beam_Nz)
         A_pix_A2 = du * dv
-        # Legacy column-integral prefactor (per-slice constant).
         C = (r_e_A * lam_A * lam_A) / (two_pi * A_pix_A2)
-        # Per-slice Born/Authier voxel-density prefactor.
         edges_arr = np.asarray(slice_edges_A, dtype=np.float64)
         if nS > 0:
-            dz_per_slice = np.diff(edges_arr).astype(np.float64)
+            dz_per_slice = np.diff(edges_arr)
             dz_per_slice = np.where(dz_per_slice > 0.0, dz_per_slice, 1.0)
         else:
-            dz_per_slice = np.ones(0, dtype=np.float64)
-        C_born = (r_e_A * lam_A * lam_A) / (
-            np.pi * A_pix_A2 * dz_per_slice
-        )  # (nS,)
+            dz_per_slice = np.ones(0)
+        C_born = (r_e_A * lam_A * lam_A) / (np.pi * A_pix_A2 * dz_per_slice)
 
-        # Unique delta_g vectors
-        unique_dg = {}
+        # Unique delta_g vectors; (a, b) pairs sharing a delta_g share a map.
+        pair_dg = {}
         for a in range(M):
             for b in range(M):
-                dg = beam_info[a]["G"] - beam_info[b]["G"]
-                unique_dg[(a, b)] = dg.astype(np.float64)
+                pair_dg[(a, b)] = (np.asarray(beam_info[a]["G"], np.float64)
+                                   - np.asarray(beam_info[b]["G"], np.float64))
+        uniq = {}
+        alias = {}
+        for key, dg in pair_dg.items():
+            t = tuple(np.round(dg, 9))
+            if t not in uniq:
+                uniq[t] = key
+            alias[key] = uniq[t]
+        rep_keys = list(uniq.values())
 
-        # Databases
         f1f2_dict = self.parse_f1f2_db_all("f1f2_CromerLiberman.dat")
         f0_params_dict = self.parse_f0_db_all('f0_WaasKirf.dat')
         f0_zero_dict = self._build_f0_zero_dict(f0_params_dict)
 
-        e1 = self._beam_e1.astype(np.float32)
-        e2 = self._beam_e2.astype(np.float32)
-        k_hat = (self._direction / np.linalg.norm(self._direction)).astype(np.float32)
+        def _f_element(el_s, dg_mag):
+            """f0(s = |dg|/2) + f' - i f'' for one element (sign flipped by caller)."""
+            tbl = f1f2_dict.get(el_s)
+            if tbl is not None:
+                cplx = self.get_f1f2_from_params(self._energy, tbl)
+                f1, f2 = float(cplx.real), float(cplx.imag)
+            else:
+                f1, f2 = 0.0, 0.0
+            if dg_mag < 1e-10:
+                f0 = float(f0_zero_dict.get(el_s, 0.0))
+            else:
+                params = f0_params_dict.get(el_s)
+                if params is None:
+                    f0 = 0.0
+                else:
+                    ss = (0.5 * dg_mag) ** 2
+                    f0 = float(params[5])
+                    for ii in range(5):
+                        f0 += float(params[ii]) * np.exp(-float(params[6 + ii]) * ss)
+            return complex(f0 + f1, -f2)
 
-        dg_magnitudes = {}
-        for key, dg in unique_dg.items():
-            dg_magnitudes[key] = float(np.linalg.norm(dg))
+        R = np.asarray(stage.rotation, dtype=np.float64)
+        T = np.asarray(stage.translation, dtype=np.float64)
+        k_hat = np.asarray(self._direction, dtype=np.float64)
+        k_hat = k_hat / np.linalg.norm(k_hat)
+        R_g = cp.asarray(R)
+        T_g = cp.asarray(T)
+        e1_g = cp.asarray(np.asarray(self._beam_e1, dtype=np.float64))
+        e2_g = cp.asarray(np.asarray(self._beam_e2, dtype=np.float64))
+        kh_g = cp.asarray(k_hat)
+        edges_g = cp.asarray(edges_arr)
+        uc = float(self._beam_uc)
+        vc = float(self._beam_vc)
+
+        acc_re = {key: cp.zeros((nS, NyB, NzB), dtype=cp.float32) for key in rep_keys}
+        acc_im = {key: cp.zeros((nS, NyB, NzB), dtype=cp.float32) for key in rep_keys}
 
         def _tsc_w(d):
-            w = np.zeros_like(d, dtype=np.float32)
+            w = cp.zeros_like(d)
             m0 = d <= 0.5
             w[m0] = 0.75 - d[m0] * d[m0]
             m1 = (~m0) & (d <= 1.5)
@@ -2949,134 +3070,105 @@ class beam(logging):
             w[m1] = 0.5 * t * t
             return w
 
-        # Initialize accumulators
-        accum = {}
-        for key in unique_dg:
-            accum[key] = [np.zeros((NyB, NzB), dtype=np.complex64) for _ in range(nS)]
-
         for cid in range(1, int(sample.chunk_total or 0) + 1):
-            spc = sample.load_chunk_species(cid, use_gpu=False)
-            pos = sample.load_chunk_positions(cid, use_gpu=False).astype(np.float32)
-            if pos.size == 0:
+            spc = np.asarray(sample.load_chunk_species(cid, use_gpu=False))
+            pos = sample.load_chunk_positions(cid, use_gpu=False)
+            if pos is None or pos.size == 0:
                 continue
+            pos_g = cp.asarray(pos, dtype=cp.float64) @ R_g.T + T_g
+            au = pos_g @ e1_g
+            av = pos_g @ e2_g
+            sv = pos_g @ kh_g
+            iu = (au / du + uc).astype(cp.float32)
+            iv = (av / dv + vc).astype(cp.float32)
+            k_idx = cp.clip(cp.searchsorted(edges_g, sv, side="right") - 1,
+                            0, nS - 1).astype(cp.int64)
+            del au, av, sv
 
-            pos = pos @ stage.rotation.astype(np.float32).T
-            pos += stage.translation.astype(np.float32)
-            nA = pos.shape[0]
+            if not periodic:
+                inb = ((iu >= -1.5) & (iu <= NyB + 0.5)
+                       & (iv >= -1.5) & (iv <= NzB + 0.5))
+                if not bool(inb.any()):
+                    del inb, pos_g, iu, iv, k_idx
+                    continue
+                if not bool(inb.all()):
+                    iu = iu[inb]
+                    iv = iv[inb]
+                    k_idx = k_idx[inb]
+                    pos_g = pos_g[inb]
+                    spc = spc[cp.asnumpy(inb)]
+                del inb
 
-            # Per-element scattering factors
-            f1_arr = np.zeros(nA, np.float32)
-            f2_arr = np.zeros(nA, np.float32)
-            f0z_arr = np.zeros(nA, np.float32)
-            for el in np.unique(spc):
-                el_s = str(el)
-                m = (spc == el_s)
-                f0z_arr[m] = float(f0_zero_dict.get(el_s, 0.0))
-                tbl = f1f2_dict.get(el_s)
-                if tbl is not None:
-                    cplx = self.get_f1f2_from_params(self._energy, tbl)
-                    f1_arr[m] = float(cplx.real)
-                    f2_arr[m] = float(cplx.imag)
+            uniq_el, el_codes = np.unique(spc, return_inverse=True)
+            codes_g = cp.asarray(el_codes.astype(np.int32))
 
-            # Beam-basis coords and slice index
-            au = pos[:, 0] * e1[0] + pos[:, 1] * e1[1] + pos[:, 2] * e1[2]
-            av = pos[:, 0] * e2[0] + pos[:, 1] * e2[1] + pos[:, 2] * e2[2]
-            iu = au / du + float(self._beam_uc)
-            iv = av / dv + float(self._beam_vc)
-            s_vals = pos[:, 0] * k_hat[0] + pos[:, 1] * k_hat[1] + pos[:, 2] * k_hat[2]
-            k_idx = np.clip(np.searchsorted(slice_edges_A, s_vals, side="right") - 1, 0, nS - 1)
+            ic = cp.floor(iu + 0.5).astype(cp.int64)
+            jc = cp.floor(iv + 0.5).astype(cp.int64)
+            wu = [_tsc_w(cp.abs(iu - (ic + dxo).astype(cp.float32)))
+                  for dxo in (-1, 0, 1)]
+            wv = [_tsc_w(cp.abs(iv - (jc + dyo).astype(cp.float32)))
+                  for dyo in (-1, 0, 1)]
 
-            inb = (iu >= 0.0) & (iu <= (NyB - 1)) & (iv >= 0.0) & (iv <= (NzB - 1))
-            if not np.any(inb):
-                continue
-
-            iu_s, iv_s = iu[inb], iv[inb]
-            ki_s = k_idx[inb]
-            pos_s = pos[inb]
-            f1_s, f2_s, f0z_s = f1_arr[inb], f2_arr[inb], f0z_arr[inb]
-            spc_s = spc[inb]
-
-            # TSC grid centers and weights
-            ic = np.floor(iu_s + 0.5).astype(np.int64)
-            jc = np.floor(iv_s + 0.5).astype(np.int64)
-            wu_list, wv_list = [], []
-            for dx in [-1, 0, 1]:
-                wu_list.append(_tsc_w(np.abs(iu_s - (ic + dx))))
-                wv_list.append(_tsc_w(np.abs(iv_s - (jc + dx))))
-
-            for key, dg in unique_dg.items():
-                dg_mag = dg_magnitudes[key]
-
+            for key in rep_keys:
+                dg = pair_dg[key]
+                dg_mag = float(np.linalg.norm(dg))
+                ftab = np.array([_f_element(str(el), dg_mag) for el in uniq_el],
+                                dtype=np.complex64)
+                f_at = cp.asarray(ftab)[codes_g]
                 if dg_mag < 1e-10:
-                    f_real = (f0z_s + f1_s).astype(np.float32)
-                    f_imag = -f2_s.astype(np.float32)
-                    phase = np.zeros(len(pos_s), dtype=np.float64)
+                    w_c = f_at
                 else:
-                    s_val = dg_mag / (4.0 * np.pi)
-                    ss = s_val * s_val
-                    f_real = np.zeros(len(pos_s), dtype=np.float32)
-                    f_imag = -f2_s.copy()
-                    for el in np.unique(spc_s):
-                        el_s = str(el)
-                        m = (spc_s == el_s)
-                        params = f0_params_dict.get(el_s)
-                        if params is not None:
-                            f0_val = float(params[5])
-                            for ii in range(5):
-                                f0_val += float(params[ii]) * np.exp(-float(params[6 + ii]) * ss)
-                            f_real[m] = f0_val + f1_s[m]
+                    ph = -two_pi * (pos_g @ cp.asarray(dg))
+                    w_c = f_at * cp.exp(1j * ph).astype(cp.complex64)
+                    del ph
+                w_re = cp.ascontiguousarray(w_c.real).astype(cp.float32)
+                w_im = cp.ascontiguousarray(w_c.imag).astype(cp.float32)
+                del w_c
+                out_re = acc_re[key].ravel()
+                out_im = acc_im[key].ravel()
+                for di, dxo in enumerate((-1, 0, 1)):
+                    ii = ic + dxo
+                    for dj, dyo in enumerate((-1, 0, 1)):
+                        jj = jc + dyo
+                        fac = wu[di] * wv[dj]
+                        if periodic:
+                            flat = (k_idx * NyB + cp.mod(ii, NyB)) * NzB + cp.mod(jj, NzB)
+                            cupyx.scatter_add(out_re, flat, w_re * fac)
+                            cupyx.scatter_add(out_im, flat, w_im * fac)
                         else:
-                            f_real[m] = f1_s[m]
-                    phase = -two_pi * (dg[0] * pos_s[:, 0].astype(np.float64)
-                                       + dg[1] * pos_s[:, 1].astype(np.float64)
-                                       + dg[2] * pos_s[:, 2].astype(np.float64))
+                            ok = ((ii >= 0) & (ii < NyB) & (jj >= 0) & (jj < NzB)
+                                  & (fac > 0))
+                            flat = ((k_idx * NyB + ii) * NzB + jj)[ok]
+                            cupyx.scatter_add(out_re, flat, (w_re * fac)[ok])
+                            cupyx.scatter_add(out_im, flat, (w_im * fac)[ok])
+                del w_re, w_im, f_at
+            del pos_g, iu, iv, k_idx, ic, jc, wu, wv, codes_g
+            cp.get_default_memory_pool().free_all_blocks()
 
-                cos_ph = np.cos(phase).astype(np.float32)
-                sin_ph = np.sin(phase).astype(np.float32)
-                w_real = f_real * cos_ph - f_imag * sin_ph
-                w_imag = f_real * sin_ph + f_imag * cos_ph
-
-                for di, dx in enumerate([-1, 0, 1]):
-                    ii = ic + dx
-                    for dj, dy in enumerate([-1, 0, 1]):
-                        jj = jc + dy
-                        fac = wu_list[di] * wv_list[dj]
-                        mask = (ii >= 0) & (ii < NyB) & (jj >= 0) & (jj < NzB) & (fac > 0.0)
-                        if not np.any(mask):
-                            continue
-                        pidx = (ii[mask] * NzB + jj[mask]).astype(np.int64)
-                        wsel = fac[mask]
-                        kis = ki_s[mask]
-                        vals = (w_real[mask] * wsel) + 1j * (w_imag[mask] * wsel)
-                        for s in np.unique(kis):
-                            ms = (kis == s)
-                            np.add.at(accum[key][s].ravel(), pidx[ms], vals[ms].astype(np.complex64))
-
-        # Apply prefactor (per-slice for born_convention, scalar otherwise)
-        # and optional blur.
         result = {}
-        for key in unique_dg:
-            maps = accum[key]
-            for i in range(nS):
-                if born_convention:
-                    maps[i] = (np.complex64(C_born[i]) * maps[i]).astype(np.complex64)
-                else:
-                    maps[i] = (C * maps[i]).astype(np.complex64)
-            result[key] = maps
-
-        if int(kernel_radius) > 0:
-            rad = int(kernel_radius)
-            sig = max(1e-6, rad / 2.0)
-            y, x = np.ogrid[-rad:rad + 1, -rad:rad + 1]
-            kern = np.exp(-(x * x + y * y) / (2.0 * sig * sig)).astype(np.float32)
-            kern /= max(kern.sum(), 1e-20)
-            Fk = np.fft.fft2(kern, s=(NyB, NzB))
-            for key in result:
-                for i in range(nS):
-                    m = result[key][i]
-                    m = np.fft.ifft2(np.fft.fft2(m) * Fk).astype(np.complex64)
-                    result[key][i] = m
-
+        for key in rep_keys:
+            maps = (acc_re[key] + 1j * acc_im[key]).astype(cp.complex64)
+            if born_convention:
+                maps = maps * cp.asarray(C_born, dtype=cp.float32)[:, None, None]
+            else:
+                maps = maps * np.float32(C)
+            if int(kernel_radius) > 0:
+                rad = int(kernel_radius)
+                sig = max(1e-6, rad / 2.0)
+                y, x = np.ogrid[-rad:rad + 1, -rad:rad + 1]
+                kern = np.exp(-(x * x + y * y) / (2.0 * sig * sig)).astype(np.float32)
+                kern /= max(kern.sum(), 1e-20)
+                Fk = cp.fft.fft2(cp.asarray(kern), s=(NyB, NzB))
+                maps = cp.fft.ifft2(cp.fft.fft2(maps, axes=(1, 2)) * Fk[None],
+                                    axes=(1, 2)).astype(cp.complex64)
+            maps_h = cp.asnumpy(maps.astype(cp.complex64))
+            result[key] = [np.ascontiguousarray(maps_h[k]) for k in range(nS)]
+            del maps
+        for key, rep in alias.items():
+            if key not in result:
+                result[key] = result[rep]
+        del acc_re, acc_im
+        cp.get_default_memory_pool().free_all_blocks()
         return result
 
     @staticmethod
@@ -3138,6 +3230,17 @@ class beam(logging):
                                (a.y*b.x - a.x*b.y) * inv);
         }
 
+        // Slice transmission for two coupled beams.  The Takagi-Taupin row
+        // for beam m reads  (s_m . grad) E_m = i (k/2) sum_n chi_{m-n} E_n
+        // along the beam's own direction s_m.  Stepping every beam by the
+        // same dz along the multislice axis means row m advances a path
+        // dz / cos(theta_m), so row m carries the obliquity factor
+        // ob_m = 1 / cos(theta_m):
+        //     M = i * k_dz * [[ob0*c0, ob0*cmh], [ob1*ch, ob1*c0]]
+        // The diagonal is no longer degenerate, so the general closed form
+        // exp(M) = e^{tr/2} (cosh w I + sinh(w)/w N),  N = M - (tr/2) I,
+        // w^2 = ((m00-m11)/2)^2 + m01*m10, is used.  ob0 = ob1 = 1
+        // reproduces the previous kernel.
         extern "C" __global__
         void beam_couple_2x2_kernel(
             float2* __restrict__ E0,
@@ -3146,6 +3249,8 @@ class beam(logging):
             const float2* __restrict__ chi_h,
             const float2* __restrict__ chi_mh,
             const float  k_dz,
+            const float  ob0,
+            const float  ob1,
             const int    N
         )
         {
@@ -3158,26 +3263,27 @@ class beam(logging):
             float2 ch  = chi_h[idx];
             float2 cmh = chi_mh[idx];
 
-            // M = i * k_dz * [[c0, cmh], [ch, c0]]
-            float2 m00 = make_float2(-c0.y  * k_dz, c0.x  * k_dz);
-            float2 m01 = make_float2(-cmh.y * k_dz, cmh.x * k_dz);
-            float2 m10 = make_float2(-ch.y  * k_dz, ch.x  * k_dz);
-            float2 m11 = m00;
+            const float k0 = k_dz * ob0;
+            const float k1 = k_dz * ob1;
+            float2 m00 = make_float2(-c0.y  * k0, c0.x  * k0);
+            float2 m01 = make_float2(-cmh.y * k0, cmh.x * k0);
+            float2 m10 = make_float2(-ch.y  * k1, ch.x  * k1);
+            float2 m11 = make_float2(-c0.y  * k1, c0.x  * k1);
 
-            float2 half_tr = m00;
-            float2 det = make_float2(
-                m00.x*m11.x - m00.y*m11.y - (m01.x*m10.x - m01.y*m10.y),
-                m00.x*m11.y + m00.y*m11.x - (m01.x*m10.y + m01.y*m10.x));
+            float2 half_tr = make_float2(0.5f * (m00.x + m11.x), 0.5f * (m00.y + m11.y));
+            float2 dd      = make_float2(0.5f * (m00.x - m11.x), 0.5f * (m00.y - m11.y));
 
-            float2 half_tr_sq = cmul(half_tr, half_tr);
-            float2 w2 = make_float2(half_tr_sq.x - det.x, half_tr_sq.y - det.y);
+            // w^2 = dd^2 + m01*m10
+            float2 dd2 = cmul(dd, dd);
+            float2 od  = cmul(m01, m10);
+            float2 w2 = make_float2(dd2.x + od.x, dd2.y + od.y);
             float2 w = csqrt(w2);
             float2 exp_ht = cexp(half_tr);
 
             float w_mag = sqrtf(w.x*w.x + w.y*w.y);
             float2 cosh_w, sinhw_over_w;
             if (w_mag < 1e-6f) {
-                cosh_w = make_float2(1.0f, 0.0f);
+                cosh_w = make_float2(1.0f + 0.5f * w2.x, 0.5f * w2.y);
                 sinhw_over_w = make_float2(1.0f + (w2.x / 6.0f), w2.y / 6.0f);
             } else {
                 cosh_w = ccosh(w);
@@ -3185,10 +3291,11 @@ class beam(logging):
                 sinhw_over_w = cdiv(sinh_w, w);
             }
 
-            float2 R00 = cmul(exp_ht, cosh_w);
+            float2 sd = cmul(sinhw_over_w, dd);
+            float2 R00 = cmul(exp_ht, make_float2(cosh_w.x + sd.x, cosh_w.y + sd.y));
+            float2 R11 = cmul(exp_ht, make_float2(cosh_w.x - sd.x, cosh_w.y - sd.y));
             float2 R01 = cmul(exp_ht, cmul(sinhw_over_w, m01));
             float2 R10 = cmul(exp_ht, cmul(sinhw_over_w, m10));
-            float2 R11 = R00;
 
             E0[idx] = cadd(cmul(R00, e0), cmul(R01, e1));
             E1[idx] = cadd(cmul(R10, e0), cmul(R11, e1));
@@ -3198,14 +3305,20 @@ class beam(logging):
         mod = hardware.raw_module(src)
         return mod.get_function('beam_couple_2x2_kernel')
 
-    def _beam_transmission_step_gpu(self, E_beams, chi_maps_slice, k_A):
+    def _beam_transmission_step_gpu(self, E_beams, chi_maps_slice, k_A,
+                                    obliquity=None):
         """
         Apply per-pixel matrix-exponential transmission step (Eq. 10 of the
         dynamical-method plan) on GPU.
 
-        For M=1: applies the scalar update E0 *= exp(i*k_A*chi0).
+        ``obliquity`` holds 1/cos(theta_m) per beam, theta_m the angle between
+        beam m's carrier and the multislice axis: the Takagi-Taupin row for
+        beam m advances along its own direction, so a step dz along the axis
+        is a path dz/cos(theta_m) for that beam.  None means all ones.
+
+        For M=1: applies the scalar update E0 *= exp(i*k_A*ob0*chi0).
         For M=2: applies the closed-form 2x2 matrix exponential of
-                 i*k_A*[[chi0, chi_-h], [chi_h, chi0]].
+                 i*k_A*[[ob0*chi0, ob0*chi_-h], [ob1*chi_h, ob1*chi0]].
         For M>2: not yet implemented (PadÃ© path deferred).
 
         Note on units: ``k_A`` should equal ``k * dz`` for true voxel-density
@@ -3222,12 +3335,18 @@ class beam(logging):
             list of M CuPy arrays (modified in-place, also returned).
         """
         M = len(E_beams)
+        if obliquity is None:
+            ob = [1.0] * M
+        else:
+            ob = [float(o) for o in obliquity]
+            if len(ob) != M:
+                raise ValueError("obliquity must have one entry per beam")
 
         if M == 1:
             chi0 = chi_maps_slice[(0, 0)]
             if not isinstance(chi0, cp.ndarray):
                 chi0 = cp.asarray(chi0, dtype=cp.complex64)
-            arg = (1j * k_A * chi0).astype(cp.complex64)
+            arg = (1j * (k_A * ob[0]) * chi0).astype(cp.complex64)
             E_beams[0] = (E_beams[0] * cp.exp(arg)).astype(cp.complex64)
             return E_beams
 
@@ -3259,7 +3378,8 @@ class beam(logging):
                 (grid,), (block,),
                 (E0_flat, E1_flat,
                  chi0.ravel(), chi_h.ravel(), chi_mh.ravel(),
-                 np.float32(k_A), np.int32(N))
+                 np.float32(k_A), np.float32(ob[0]), np.float32(ob[1]),
+                 np.int32(N))
             )
             E_beams[0] = E0_flat.reshape(NyB, NzB)
             E_beams[1] = E1_flat.reshape(NyB, NzB)
@@ -3268,7 +3388,66 @@ class beam(logging):
         raise NotImplementedError(
             f"Beam transmission for M={M} > 2 not yet implemented.")
 
-    def _beam_propagation_step_gpu(self, E_beams, dz_A, beam_info):
+    def _asp_periodic_gpu(self, field, dy_m, dz_pix_m, z_m, kernel,
+                          k_g_axis, k_g_perp_y, k_g_perp_z):
+        """
+        Unpadded angular-spectrum step on a periodic transverse cell.
+
+        Same transfer function as _angular_spectrum_propagate_gpu, applied on
+        the bare FFT grid so the field wraps: the transverse cell is a
+        periodic supercell (plane-wave / laterally infinite crystal).
+
+        Args:
+            field: complex (N0, N1) CuPy array, axis0 = e1/u, axis1 = e2/v.
+            dy_m: pitch along axis1 (metres), pairs with k_g_perp_y.
+            dz_pix_m: pitch along axis0 (metres), pairs with k_g_perp_z.
+            z_m: propagation distance (metres).
+            kernel: prop_mul_kernel handle.
+            k_g_axis, k_g_perp_y, k_g_perp_z: carrier components (rad/m).
+
+        Returns:
+            complex64 CuPy array (N0, N1).
+        """
+        F0 = cp.asarray(field, dtype=cp.complex64)
+        N0, N1 = int(F0.shape[0]), int(F0.shape[1])
+        k = 2.0 * np.pi / float(self._wavelength)
+        ky = (2.0 * np.pi) * cp.fft.fftfreq(N1, d=float(dy_m)).astype(cp.float32)
+        kz = (2.0 * np.pi) * cp.fft.fftfreq(N0, d=float(dz_pix_m)).astype(cp.float32)
+        Fp = cp.fft.fft2(F0)
+        block = (16, 16)
+        grid = ((N1 + block[0] - 1) // block[0],
+                (N0 + block[1] - 1) // block[1])
+        kernel(grid, block,
+               (ky, kz, cp.float32(k), cp.float32(z_m),
+                np.int32(N1), np.int32(N0), Fp,
+                cp.float32(k_g_axis), cp.float32(k_g_perp_y),
+                cp.float32(k_g_perp_z)))
+        return cp.fft.ifft2(Fp).astype(cp.complex64)
+
+    def _spectral_taper_gpu(self, field, frac):
+        """
+        Cosine-squared low-pass on the top (1 - frac) of the transverse
+        spectrum of an envelope field (both axes).  Suppresses the
+        grid-Nyquist ringing that a hard edge (slit, crystal boundary)
+        seeds in the split-step scheme; content below frac * f_Nyquist is
+        untouched.
+        """
+        frac = float(frac)
+        if frac >= 1.0:
+            return field
+        F = cp.fft.fft2(cp.asarray(field, dtype=cp.complex64))
+        for axis, n in ((0, F.shape[0]), (1, F.shape[1])):
+            if n < 4:
+                continue
+            f = cp.abs(cp.fft.fftfreq(n)) * 2.0          # 0..1 in units of f_Nyquist
+            w = cp.ones(n, dtype=cp.float32)
+            m = f > frac
+            w[m] = cp.cos(0.5 * cp.pi * (f[m] - frac) / max(1.0 - frac, 1e-6)) ** 2
+            F *= w.reshape((-1, 1) if axis == 0 else (1, -1))
+        return cp.fft.ifft2(F).astype(cp.complex64)
+
+    def _beam_propagation_step_gpu(self, E_beams, dz_A, beam_info,
+                                   periodic=False, spectral_taper=None):
         """
         Per-beam angular-spectrum propagation by ``dz_A`` Angstrom with
         per-beam carrier-wave subtraction (Eq. 11 of the dynamical-method
@@ -3285,6 +3464,8 @@ class beam(logging):
             dz_A: slice thickness in Angstrom.
             beam_info: list of M beam descriptors providing 'k_vec' (1/Angstrom,
                 with 2 pi) and 'cos_theta' (legacy fallback if k_vec missing).
+            periodic: treat the transverse grid as a periodic cell (no
+                padding, field wraps).
 
         Returns:
             list of M propagated CuPy arrays.
@@ -3337,13 +3518,20 @@ class beam(logging):
             k_g_axis_m = k_g_axis_iA * 1e10
             k_g_perp_y_m = k_g_perp_y_iA * 1e10
             k_g_perp_z_m = k_g_perp_z_iA * 1e10
-            E_beams[m] = self._angular_spectrum_propagate_gpu(
-                E_beams[m], dy_m, dz_pix_m, dz_m, kernel,
-                step_max=0.02, pad_factor=1.0, padding_mode="edge",
-                k_g_axis=k_g_axis_m,
-                k_g_perp_y=k_g_perp_y_m,
-                k_g_perp_z=k_g_perp_z_m,
-            )
+            if periodic:
+                E_beams[m] = self._asp_periodic_gpu(
+                    E_beams[m], dy_m, dz_pix_m, dz_m, kernel,
+                    k_g_axis_m, k_g_perp_y_m, k_g_perp_z_m)
+            else:
+                E_beams[m] = self._angular_spectrum_propagate_gpu(
+                    E_beams[m], dy_m, dz_pix_m, dz_m, kernel,
+                    step_max=0.02, pad_factor=1.0, padding_mode="edge",
+                    k_g_axis=k_g_axis_m,
+                    k_g_perp_y=k_g_perp_y_m,
+                    k_g_perp_z=k_g_perp_z_m,
+                )
+            if spectral_taper is not None:
+                E_beams[m] = self._spectral_taper_gpu(E_beams[m], spectral_taper)
         return E_beams
 
     def _beam_coupling_step_gpu(self, E_beams, chi_maps_slice, k_A,
@@ -3488,6 +3676,13 @@ class beam(logging):
                 np.searchsorted(edges_A, s_vals, side="right") - 1,
                 0, n_final - 1,
             ).astype(np.int32)
+            # Fractional depth inside the slice, for interpolating the
+            # envelope between the slice entrance and exit fields.
+            e_lo = np.asarray(edges_A, dtype=np.float64)[k_idx]
+            e_hi = np.asarray(edges_A, dtype=np.float64)[k_idx + 1]
+            s_frac = np.clip((s_vals.astype(np.float64) - e_lo)
+                             / np.maximum(e_hi - e_lo, 1e-30), 0.0, 1.0
+                             ).astype(np.float32)
 
             # Sort THIS chunk's atoms by slice in place; keeps slice atoms
             # contiguous so the multislice loop can do range slices directly.
@@ -3498,6 +3693,7 @@ class beam(logging):
             iv_int = iv_int[sort_idx]
             iu_frac = iu_frac[sort_idx]
             iv_frac = iv_frac[sort_idx]
+            s_frac = s_frac[sort_idx]
             k_idx = k_idx[sort_idx]
 
             # Per-chunk slice_starts indexing into THIS chunk's arrays.
@@ -3513,6 +3709,7 @@ class beam(logging):
                 "iv_int": iv_int,
                 "iu_frac": iu_frac,
                 "iv_frac": iv_frac,
+                "s_frac": s_frac,
                 "slice_starts": chunk_slice_starts,
                 "N_total": N_chunk,
             }
@@ -3529,14 +3726,16 @@ class beam(logging):
 
     def _sample_envelopes_at_atoms_inplace(
         self, E_beams_gpu, iu_int, iv_int, iu_frac, iv_frac,
-        out_M_amps_slice, NyB, NzB,
+        out_M_amps_slice, NyB, NzB, periodic=False,
+        E_prev_gpu=None, s_frac=None,
     ):
         """
         Bilinear-interpolate the M envelope wavefields at atom positions.
 
         Consumes the FP32-robust pre-split (int, frac) coordinate schema from
         ``_build_atom_table_for_multislice``.  Atoms outside the grid are
-        zeroed.  Modifies ``out_M_amps_slice`` in place.
+        zeroed, or wrapped when ``periodic`` (grid treated as a periodic
+        transverse cell).  Modifies ``out_M_amps_slice`` in place.
 
         Args:
             E_beams_gpu: list of M CuPy complex64 arrays (NyB, NzB).
@@ -3544,29 +3743,47 @@ class beam(logging):
             iu_frac, iv_frac: (N_atoms_in_slice,) float32 weights in [0, 1).
             out_M_amps_slice: (N_atoms_in_slice, M) numpy complex64 (modified).
             NyB, NzB: grid dimensions.
+            periodic: wrap indices modulo the grid instead of zeroing.
+            E_prev_gpu, s_frac: optional slice-entrance fields and per-atom
+                fractional depth in the slice; the sample is then the linear
+                interpolation (1 - s) * E_prev + s * E at the atom's depth
+                instead of the slice-exit value.
         """
         M = len(E_beams_gpu)
-        in_grid = ((iu_int >= 0) & (iu_int < NyB - 1) &
-                   (iv_int >= 0) & (iv_int < NzB - 1))
-        iy0 = np.clip(iu_int, 0, NyB - 2)
-        iz0 = np.clip(iv_int, 0, NzB - 2)
-        iy1 = iy0 + 1
-        iz1 = iz0 + 1
+        if periodic:
+            iy0 = np.mod(iu_int, NyB)
+            iz0 = np.mod(iv_int, NzB)
+            iy1 = np.mod(iy0 + 1, NyB)
+            iz1 = np.mod(iz0 + 1, NzB)
+            in_grid = None
+        else:
+            in_grid = ((iu_int >= 0) & (iu_int < NyB - 1) &
+                       (iv_int >= 0) & (iv_int < NzB - 1))
+            iy0 = np.clip(iu_int, 0, NyB - 2)
+            iz0 = np.clip(iv_int, 0, NzB - 2)
+            iy1 = iy0 + 1
+            iz1 = iz0 + 1
         fy = iu_frac
         fz = iv_frac
 
-        for m_idx in range(M):
-            E_m = cp.asnumpy(E_beams_gpu[m_idx])
+        def _bilinear(E_m):
             v00 = E_m[iy0, iz0]
             v10 = E_m[iy1, iz0]
             v01 = E_m[iy0, iz1]
             v11 = E_m[iy1, iz1]
-            interp = (v00 * (1.0 - fy) * (1.0 - fz)
-                      + v10 * fy * (1.0 - fz)
-                      + v01 * (1.0 - fy) * fz
-                      + v11 * fy * fz)
+            return (v00 * (1.0 - fy) * (1.0 - fz)
+                    + v10 * fy * (1.0 - fz)
+                    + v01 * (1.0 - fy) * fz
+                    + v11 * fy * fz)
+
+        for m_idx in range(M):
+            interp = _bilinear(cp.asnumpy(E_beams_gpu[m_idx]))
+            if E_prev_gpu is not None and s_frac is not None:
+                prev = _bilinear(cp.asnumpy(E_prev_gpu[m_idx]))
+                interp = prev + s_frac * (interp - prev)
             interp = interp.astype(np.complex64, copy=False)
-            interp[~in_grid] = 0.0
+            if in_grid is not None:
+                interp[~in_grid] = 0.0
             out_M_amps_slice[:, m_idx] = interp
 
     def _run_multislice_with_sampling(
@@ -3576,6 +3793,11 @@ class beam(logging):
         apply_propagation=True,
         slice_iter_reverse=False,
         initial_envelope=None,
+        obliquity=None,
+        periodic=False,
+        dc_phase=None,
+        record=None,
+        spectral_taper=None,
     ):
         """
         Stage-2 multislice driver with inline Stage-3 envelope sampling.
@@ -3587,7 +3809,8 @@ class beam(logging):
 
         Forward semantics (slice_iter_reverse=False):
             Loop k = 0, 1, ..., n_final - 1.
-            Per slice: T(+dz, chi) then P(+dz), then sample atoms in slice k.
+            Per slice: P(+dz/2) T(+dz, chi) P(+dz/2) (Strang), then sample
+            atoms in slice k (depth-interpolated between the slice faces).
             Initial condition: E_0 = self._beam_E0_map (forward beam = unity),
             E_m = 0 for m > 0, unless initial_envelope is provided.
 
@@ -3595,7 +3818,8 @@ class beam(logging):
         multislice for output-side correction (master_plan II.7, Lorentz
         reciprocity):
             Loop k = n_final - 1, n_final - 2, ..., 0.
-            Per slice: P(-dz) then T(+dz, chi), then sample atoms in slice k.
+            Per slice: P(-dz/2) T(+dz, chi) P(-dz/2), then sample atoms in
+            slice k.
             chi maps are the same as forward, with no conjugation: Lorentz
             reciprocity in absorbing media uses the symmetric, non-Hermitian
             structure of the Helmholtz operator, and chi -> chi* is the wrong
@@ -3662,30 +3886,44 @@ class beam(logging):
         for k in slice_order:
             chi_slice = {key: cp.asarray(chi_maps[key][k], dtype=cp.complex64)
                          for key in chi_maps}
+            # Slice-entrance fields, for depth interpolation at the atoms.
+            E_prev_gpu = [E.copy() for E in E_beams_gpu]
 
-            if slice_iter_reverse:
-                # Reverse: P(-dz) then T(+dz, chi).  Physical backward wave
-                # through the same absorbing medium, not the mathematical
-                # inverse of the forward step.
+            # Symmetric (Strang) split-step per slice:
+            #     P(dz/2) . T(dz, chi) . P(dz/2)
+            # where P is the angular-spectrum step or, in the column
+            # approximation, the scalar excitation-error phase dc_phase
+            # (the k_t = 0 part of the propagator).  Second order in dz: the
+            # first-order T.P form left every sampled E_h with a constant
+            # phase offset of half a slice of excitation error, which shifts
+            # rocking curves by ~dc*dz/2.  The reverse pass runs the same
+            # symmetric product with the sign of the step flipped.
+            def _half_prop():
                 if propagate_ok:
-                    try:
-                        self._beam_propagation_step_gpu(E_beams_gpu, prop_dz_A, beam_info)
-                    except Exception:
-                        pass
-                self._beam_transmission_step_gpu(
-                    E_beams_gpu, chi_slice, transmission_k_A)
-            else:
-                # Forward: T(+dz, chi) then P(+dz)
-                self._beam_transmission_step_gpu(
-                    E_beams_gpu, chi_slice, transmission_k_A)
-                if propagate_ok:
-                    try:
-                        self._beam_propagation_step_gpu(E_beams_gpu, prop_dz_A, beam_info)
-                    except Exception:
-                        pass
+                    self._beam_propagation_step_gpu(
+                        E_beams_gpu, 0.5 * prop_dz_A, beam_info, periodic=periodic,
+                        spectral_taper=spectral_taper)
+                elif dc_phase is not None:
+                    sgn = -1.0 if slice_iter_reverse else 1.0
+                    for m_idx in range(M):
+                        E_beams_gpu[m_idx] *= np.complex64(
+                            np.exp(1j * sgn * 0.5 * float(dc_phase[m_idx])))
+
+            _half_prop()
+            self._beam_transmission_step_gpu(
+                E_beams_gpu, chi_slice, transmission_k_A,
+                obliquity=obliquity)
+            _half_prop()
 
             del chi_slice
             cp.get_default_memory_pool().free_all_blocks()
+
+            if record is not None:
+                record.setdefault("depth_power", []).append(
+                    [float(cp.sum(cp.abs(E) ** 2)) for E in E_beams_gpu])
+                if record.get("store_all", False):
+                    record.setdefault("envelopes", []).append(
+                        [cp.asnumpy(E) for E in E_beams_gpu])
 
             # Sample envelopes at atoms in slice k of every chunk holding
             # atoms there.  Same call for forward and reverse; sampling runs
@@ -3696,6 +3934,12 @@ class beam(logging):
                 a_end = int(tbl["slice_starts"][k + 1])
                 if a_end <= a_start:
                     continue
+                s_frac = tbl.get("s_frac")
+                if s_frac is not None:
+                    s_frac = s_frac[a_start:a_end]
+                    if slice_iter_reverse:
+                        # reverse pass enters the slice at its far edge
+                        s_frac = 1.0 - s_frac
                 self._sample_envelopes_at_atoms_inplace(
                     E_beams_gpu,
                     tbl["iu_int"][a_start:a_end],
@@ -3703,8 +3947,13 @@ class beam(logging):
                     tbl["iu_frac"][a_start:a_end],
                     tbl["iv_frac"][a_start:a_end],
                     atom_M_amps_per_chunk[cid][a_start:a_end, :],
-                    NyB, NzB,
+                    NyB, NzB, periodic=periodic,
+                    E_prev_gpu=E_prev_gpu, s_frac=s_frac,
                 )
+            del E_prev_gpu
+
+        if record is not None:
+            record["exit_envelopes"] = [cp.asnumpy(E) for E in E_beams_gpu]
 
         # Free envelope grids
         for _i in range(len(E_beams_gpu)):
@@ -3736,7 +3985,12 @@ class beam(logging):
                                     force_unconverged=False,
                                     dynamical_mode="forward_only",
                                     multi_gpu=False,
-                                    n_gpus=None):
+                                    n_gpus=None,
+                                    periodic_transverse=False,
+                                    obliquity_correction=True,
+                                    walk_pixels_per_slice=1.0,
+                                    spectral_taper=0.75,
+                                    diagnostics=None):
         """
         Atomistic dynamical X-ray scattering via voxelized multi-beam
         multislice with per-atom Lippmann-Schwinger rescattering.
@@ -3802,10 +4056,15 @@ class beam(logging):
                 that would otherwise be raised when |g_max|*NN_dist >= 1.5
                 (collapsed window).  For diagnostic use only.
             dynamical_mode (str): One of {"forward_only", "full"}.
-                "forward_only" (default) runs a single forward multislice
-                and uses kinematic free-space output-side propagation
-                (column approximation; correct for thin samples and weak
-                reflections).  "full" additionally runs a reciprocal
+                "forward_only" (default) is the exact Lippmann-Schwinger
+                form: the interior multi-beam field is sampled at every
+                atom and summed with the free-space Green function, which
+                already carries the exit-side dynamical effects (at the
+                Bragg pixel the m>0 channel is the refraction/absorption
+                integral of the diffracted wave, the m=0 channel its
+                generation from the depleted forward wave).  "full" is a
+                legacy distorted-wave variant kept for comparison; it
+                additionally runs a reciprocal
                 multislice via Lorentz reciprocity (master_plan II.7) to
                 capture output-side dynamical corrections; the per-atom
                 amplitude becomes the elementwise product of forward and
@@ -3824,6 +4083,46 @@ class beam(logging):
                 Default False.
             n_gpus (int or None): If multi_gpu=True, cap the number of GPUs
                 used.  Default None = use all available.
+            periodic_transverse (bool): Treat the beam grid as a periodic
+                transverse supercell: chi deposition wraps, the propagator
+                runs unpadded, atom sampling wraps.  With beam_size equal to
+                the crystal's transverse extent this is the laterally
+                infinite (plane-wave) crystal; a 1x1 grid is then the exact
+                column approximation.  Default False.
+            obliquity_correction (bool): Scale row m of the slice
+                transmission by 1/cos(theta_m), theta_m the angle between
+                beam m and the multislice axis (Takagi-Taupin path length
+                per slice).  Default True; False reproduces the old
+                equal-path form.
+            walk_pixels_per_slice (float): With apply_propagation and
+                n_slices=None, cap the slice thickness so a diffracted beam
+                walks at most this many grid pitches per slice, and snap
+                the slice count so the walk per slice is an integer number
+                of pitches: the angular-spectrum step is then an exact
+                translation and a hard-edged beam or crystal boundary is
+                transported without band-limit ringing (a 4-pitch step
+                leaves a staircase that rings at the grid scale).  Default 1.
+            spectral_taper (float or None): With apply_propagation, apply a
+                cos^2 low-pass to the envelope spectrum above this fraction
+                of the grid Nyquist frequency after every propagation
+                half-step.  Removes the grid-scale ringing a hard-edged beam
+                or crystal boundary seeds in the split-step scheme; features
+                resolved by >= ~4 pixels are unaffected.  None disables.
+                Default 0.75.
+            diagnostics (dict or None): If a dict is given it is filled in
+                place with n_slices, edges_A, dz_A, beam_info, obliquity,
+                dc_phase, depth_power (per-slice sum |E_m|^2),
+                exit_envelopes (M arrays (NyB, NzB)) and, when the dict
+                carries store_all=True on entry, envelopes (per-slice list
+                of the M arrays); store_chi=True on entry also keeps
+                chi_maps.  Default None.
+
+        Beam-grid pitch for M > 1: the chi_g maps are deposited with the
+        analytic per-atom phase, so they are envelope quantities and the
+        pitch should be coarse compared to the interatomic spacing (>= ~3
+        NN distances; spiky, biased maps below that) and fine compared to
+        the envelope features (beam edges, diffracted-beam walk-off
+        thickness*tan(2 theta_B), strain fields).
 
         Returns:
             np.ndarray: Complex64 array of shape (Nz, Ny).
@@ -3851,31 +4150,11 @@ class beam(logging):
         kA = two_pi / lam_A   # 1/Angstrom
         abs_m = float(absorption_multiplier)
 
-        # ---------------- 1. Depth bounds and slicing ----------------------
+        # ---------------- 1. Depth bounds ----------------------------------
         s_min_A, s_max_A = self._compute_global_depth_bounds(sample, stage)
         thickness_A = float(max(0.0, s_max_A - s_min_A))
-
-        delta_list_cached = None
-        beta_list_cached = None
-        if thickness_A <= 0.0:
-            n_final = 1
-            edges_A = np.array([0.0, 1.0], dtype=np.float32)
-        else:
-            if n_slices is None:
-                (n_final, edges_A,
-                 delta_list_cached, beta_list_cached, _) = \
-                    self._auto_slice_count_linear_regime(
-                        sample=sample, stage=stage,
-                        kernel_radius=kernel_radius,
-                        target_step=float(target_phase_step),
-                        use_gpu=use_gpu, max_slices=2048,
-                        n_init=None, absorption_multiplier=abs_m,
-                    )
-            else:
-                n_final = int(max(1, n_slices))
-                edges_A = np.linspace(s_min_A, s_max_A, n_final + 1, dtype=np.float32)
-
-        dz_A = float(thickness_A) / max(n_final, 1)
+        periodic = bool(periodic_transverse)
+        diag = diagnostics if isinstance(diagnostics, dict) else None
 
         # ---------------- 2. Beam selection (with cos_theta) ----------------
         k_hat = np.asarray(self._direction, dtype=np.float64)
@@ -3899,89 +4178,154 @@ class beam(logging):
                 "cos_theta": 1.0,
             }]
 
-        # ---------------- 2.5 Convergent-regime check (master_plan I.6) -----
-        # For M > 1, the beam grid pitch (du, dv) from _init_beam_grid must
-        # fall in the convergent window [NN_dist/3, 1/(2*|g_max|)].  Outside
-        # it the simulation runs to completion with a wrong result:
-        #   - too coarse (du > 1/(2|g_max|)):  chi_g aliased -> refractive
-        #     only; multislice misses Bragg-channel coupling and recovers
-        #     the kinematic Born series.
-        #   - too fine   (du < NN_dist/3):     bimodal chi field -> per-atom
-        #     amplitudes biased by 30-40%.
-        # Raises UserWarning, or RuntimeError under
-        # convergent_regime_check="error".  The beam grid is not resized;
-        # caller-managed grid setup downstream depends on it.
+        # Per-beam geometry along the multislice axis (= beam axis k_hat):
+        #   obliquity  1/cos(theta_m)      Takagi-Taupin path per slice
+        #   dc_rate    sqrt(k^2-|k_m,perp|^2) - k_m,axis   [rad/A]
+        # dc_rate is the k_t = 0 propagator phase, i.e. the excitation
+        # error of beam m; it is applied as a scalar per slice when the
+        # propagation step is off (column approximation) and is contained
+        # in the angular-spectrum step otherwise.
+        e1_v = np.asarray(self._beam_e1, dtype=np.float64)
+        e2_v = np.asarray(self._beam_e2, dtype=np.float64)
+
+        def _beam_geometry(binfo):
+            obl, rate, tan_walk, pitch_walk = [], [], [], []
+            for bd in binfo:
+                kv = np.asarray(bd["k_vec"], dtype=np.float64)
+                k_ax = float(np.dot(kv, k_hat))
+                kp1 = float(np.dot(kv, e1_v))
+                kp2 = float(np.dot(kv, e2_v))
+                ct = k_ax / kA if kA > 0 else 1.0
+                if obliquity_correction and ct > 0.05:
+                    obl.append(1.0 / ct)
+                else:
+                    obl.append(1.0)
+                kt2 = kp1 * kp1 + kp2 * kp2
+                rate.append(float(np.sqrt(max(kA * kA - kt2, 0.0)) - k_ax))
+                # walk-off resolution: only axes with more than one cell
+                # matter (a single periodic cell is invariant along its axis)
+                kw1 = kp1 if NyB > 1 else 0.0
+                kw2 = kp2 if NzB > 1 else 0.0
+                kt = float(np.hypot(kw1, kw2))
+                if kt > 1e-12 and k_ax > 1e-12:
+                    tan_walk.append(kt / k_ax)
+                    pitch_walk.append(float(np.hypot(kw1 * self._beam_du,
+                                                     kw2 * self._beam_dv)) / kt)
+                else:
+                    tan_walk.append(0.0)
+                    pitch_walk.append(float(min(self._beam_du, self._beam_dv)))
+            return obl, rate, tan_walk, pitch_walk
+
+        obliquity, dc_rate, tan_walk, pitch_walk = _beam_geometry(beam_info)
+
+        # ---------------- 2.5 Beam-grid pitch check (M > 1) -----------------
+        # The chi_g maps are envelope quantities (analytic per-atom phase),
+        # so the pitch must be COARSE relative to the interatomic spacing:
+        # below ~3 NN distances a voxel column holds 0 or 1 atom row, the
+        # maps turn spiky and the sampled per-atom amplitudes are biased.
+        # On the coarse side the pitch only has to resolve the envelope
+        # (walk-off, beam edges, strain fields); advisory only.
         if M > 1 and convergent_regime_check != "off":
             check_mode = str(convergent_regime_check).lower().strip()
             if check_mode not in ("off", "warn", "error"):
                 check_mode = "warn"
-
             NN_resolved = NN_dist_A
             if NN_resolved is None:
                 NN_resolved = self._estimate_nearest_neighbor_distance(
                     sample, n_samples=2048)
-
+            msgs = []
+            du_now = float(self._beam_du)
+            dv_now = float(self._beam_dv)
             if NN_resolved is not None and NN_resolved > 0:
-                g_list = [np.asarray(b["G"], dtype=np.float64) for b in beam_info]
-                Lx_A_check = float(NyB) * float(self._beam_du)
-                Ly_A_check = float(NzB) * float(self._beam_dv)
-                Lz_A_check = float(max(thickness_A, 1.0))
-                try:
-                    Nx_auto, Ny_auto, _Nz_auto, dx_target, dy_target, _dz_target, diag = \
-                        beam._auto_voxel_grid(
-                            g_list, (Lx_A_check, Ly_A_check, Lz_A_check),
-                            float(NN_resolved),
-                            float(dz_A) if dz_A > 0 else 1.0,
-                            strict_nyquist=(not commensurate_supercell),
-                            force_unconverged=force_unconverged,
-                        )
-                except RuntimeError as _e:
-                    if check_mode == "error":
-                        raise
-                    warnings.warn(
-                        f"[atomic_scattering_dynamical] convergent-regime "
-                        f"window collapsed: {_e}.  Continuing in unconverged "
-                        f"regime; expect 30-40% bias on Bragg-channel "
-                        f"amplitudes.")
-                else:
-                    du_now = float(self._beam_du)
-                    dv_now = float(self._beam_dv)
-                    in_regime = (
-                        diag["dx_tsc_lower"] <= du_now <= diag["dx_nyquist_upper"]
-                        and diag["dx_tsc_lower"] <= dv_now <= diag["dx_nyquist_upper"]
-                    )
-                    if not in_regime:
-                        msg = (
-                            f"Beam grid (du={du_now:.4f} A, dv={dv_now:.4f} A) "
-                            f"is outside the convergent window for M={M}: "
-                            f"[{diag['dx_tsc_lower']:.4f}, "
-                            f"{diag['dx_nyquist_upper']:.4f}] A.  "
-                            f"_auto_voxel_grid recommends ~{dx_target:.4f} A.  "
-                        )
-                        if du_now > diag["dx_nyquist_upper"]:
-                            msg += ("Current grid is TOO COARSE: chi_g is "
-                                    "aliased; simulation will silently "
-                                    "produce KINEMATIC-only / refractive "
-                                    "results (no Pendellosung, no Borrmann). "
-                                    " ")
-                        elif du_now < diag["dx_tsc_lower"]:
-                            msg += ("Current grid is TOO FINE: chi field is "
-                                    "bimodal; per-atom amplitudes biased by "
-                                    "30-40%.  ")
-                        msg += (f"Suggested action: increase beam_samples so "
-                                f"that du = dv ~ {dx_target:.4f} A (e.g. "
-                                f"beam_samples=({Nx_auto},{Ny_auto}) for the "
-                                f"current sample cross-section).")
-                        if check_mode == "error":
-                            raise RuntimeError(
-                                "[atomic_scattering_dynamical] " + msg)
-                        warnings.warn(
-                            "[atomic_scattering_dynamical] " + msg)
+                lo = 3.0 * float(NN_resolved)
+                if du_now < lo and not (periodic and NyB == 1):
+                    msgs.append(f"du={du_now:.3f} A < 3*NN={lo:.3f} A (too fine: "
+                                f"spiky chi maps, biased per-atom amplitudes)")
+                if dv_now < lo and not (periodic and NzB == 1):
+                    msgs.append(f"dv={dv_now:.3f} A < 3*NN={lo:.3f} A (too fine: "
+                                f"spiky chi maps, biased per-atom amplitudes)")
             else:
-                warnings.warn(
-                    "[atomic_scattering_dynamical] convergent-regime check "
-                    "skipped: NN_dist_A could not be resolved (pass NN_dist_A "
-                    "explicitly to enable the check).")
+                msgs.append("NN_dist_A could not be resolved; pitch check "
+                            "skipped (pass NN_dist_A explicitly)")
+            if apply_propagation and not (periodic and NyB * NzB == 1):
+                walk = max((t * thickness_A for t in tan_walk), default=0.0)
+                if walk > 0.0 and max(du_now, dv_now) > 0.25 * walk:
+                    msgs.append(f"pitch {max(du_now, dv_now):.1f} A is coarse "
+                                f"against the diffracted-beam walk-off "
+                                f"{walk:.1f} A over the thickness; the "
+                                f"envelope may be under-resolved")
+            if msgs:
+                msg = ("[atomic_scattering_dynamical] beam-grid pitch: "
+                       + "; ".join(msgs))
+                if check_mode == "error" and any("too fine" in m for m in msgs):
+                    raise RuntimeError(msg)
+                warnings.warn(msg)
+
+        # ---------------- 1b. Slicing --------------------------------------
+        delta_list_cached = None
+        beta_list_cached = None
+        if thickness_A <= 0.0:
+            n_final = 1
+            edges_A = np.array([0.0, 1.0], dtype=np.float32)
+        elif n_slices is not None:
+            n_final = int(max(1, n_slices))
+            edges_A = np.linspace(s_min_A, s_max_A, n_final + 1, dtype=np.float32)
+        elif M == 1:
+            (n_final, edges_A,
+             delta_list_cached, beta_list_cached, _) = \
+                self._auto_slice_count_linear_regime(
+                    sample=sample, stage=stage,
+                    kernel_radius=kernel_radius,
+                    target_step=float(target_phase_step),
+                    use_gpu=use_gpu, max_slices=2048,
+                    n_init=None, absorption_multiplier=abs_m,
+                )
+        else:
+            # Coupling-resolved slice count.  A one-slice probe of the chi_g
+            # maps gives max |chi_g|; every per-slice phase must stay below
+            # target_phase_step:
+            #   coupling / refraction   (pi/lambda) dz |chi| ob_max
+            #   excitation error        |dc_rate| dz
+            #   walk-off (propagation)  dz tan(theta_m) <= walk_pixels * pitch
+            ts = float(max(1e-6, target_phase_step))
+            edges_probe = np.array([s_min_A, s_max_A], dtype=np.float32)
+            sf_probe = self._build_structure_factor_maps_gpu(
+                sample, stage, edges_probe, beam_info, kernel_radius,
+                born_convention=True, periodic=periodic)
+            chi_max = 0.0
+            for key in sf_probe:
+                chi_max = max(chi_max, float(np.max(np.abs(sf_probe[key][0]))))
+            del sf_probe
+            n_coup = int(np.ceil(np.pi / lam_A * thickness_A * chi_max
+                                 * max(obliquity) / ts))
+            n_dc = int(np.ceil(max(abs(r) for r in dc_rate) * thickness_A / ts))
+            n_walk = 0
+            if apply_propagation and not (periodic and NyB * NzB == 1):
+                wp = float(max(0.5, walk_pixels_per_slice))
+                for t_w, p_w in zip(tan_walk, pitch_walk):
+                    if t_w > 0.0 and p_w > 0.0:
+                        n_walk = max(n_walk, int(np.ceil(
+                            thickness_A * t_w / (wp * p_w))))
+            n_final = int(min(max(4, n_coup, n_dc, n_walk), 2048))
+            # Snap to an integer-pitch walk per slice for the dominant
+            # walking beam (exact translation in the propagation step).
+            if apply_propagation and not (periodic and NyB * NzB == 1):
+                walks = [(t_w * thickness_A, p_w) for t_w, p_w in zip(tan_walk, pitch_walk)
+                         if t_w > 0.0 and p_w > 0.0]
+                if walks:
+                    w_tot, p_w = max(walks, key=lambda w: w[0] / w[1])
+                    m_pix = max(1, int(np.floor(w_tot / (p_w * n_final))))
+                    n_snap = int(round(w_tot / (m_pix * p_w)))
+                    if 1 <= n_snap <= 2048:
+                        n_final = max(n_final if m_pix > 1 else 1, n_snap)
+            edges_A = np.linspace(s_min_A, s_max_A, n_final + 1, dtype=np.float32)
+            self._log("verbose",
+                      f"[beam] dynamical slicing: n={n_final} "
+                      f"(coupling {n_coup}, excitation {n_dc}, walk {n_walk}; "
+                      f"max|chi_g|={chi_max:.3e})")
+
+        dz_A = float(thickness_A) / max(n_final, 1)
+        dc_phase = [r * dz_A for r in dc_rate]
 
         # ---------------- 3. Build chi maps --------------------------------
         # M=1: legacy column-integral chi_0 from _compute_beam_slice_integrals_*.
@@ -4025,7 +4369,7 @@ class beam(logging):
             if thickness_A > 0.0:
                 sf_maps = self._build_structure_factor_maps_gpu(
                     sample, stage, edges_A, beam_info, kernel_radius,
-                    born_convention=True)
+                    born_convention=True, periodic=periodic)
                 chi_maps = {}
                 for key in sf_maps:
                     chi_maps[key] = []
@@ -4039,6 +4383,21 @@ class beam(logging):
                     for b in range(M):
                         chi_maps[(a, b)] = [np.zeros((NyB, NzB), dtype=np.complex64)
                                             for _ in range(n_final)]
+
+        if diag is not None:
+            diag.update({
+                "n_slices": int(n_final),
+                "edges_A": np.asarray(edges_A, dtype=np.float64),
+                "dz_A": float(dz_A),
+                "thickness_A": float(thickness_A),
+                "beam_info": beam_info,
+                "obliquity": list(obliquity),
+                "dc_phase": list(dc_phase),
+                "transmission_k_A": float(transmission_k_A),
+                "periodic": periodic,
+            })
+            if diag.get("store_chi", False):
+                diag["chi_maps"] = chi_maps
 
         # ---------------- 4. Initial envelopes are set inside
         #                      _run_multislice_with_sampling. ---------------
@@ -4076,35 +4435,30 @@ class beam(logging):
             apply_propagation=apply_propagation,
             slice_iter_reverse=False,
             initial_envelope=None,
+            obliquity=obliquity,
+            periodic=periodic,
+            dc_phase=dc_phase,
+            record=diag,
+            spectral_taper=spectral_taper,
         )
 
         # ---------------- 6b. Reciprocal multislice (dynamical_mode="full") -
-        # Output-side dynamical correction via Lorentz reciprocity
-        # (master_plan II.7).  A second multislice runs physically backward
-        # through the same absorbing medium, entrance plane at the crystal's
-        # exit face.  Per-atom amplitudes from the reciprocal envelopes
-        # (A_g_R) multiply elementwise into A_g_F; Stage 4 (the LS far-field
-        # kernel pass) reads the combined illumination factor.
-        #
-        # At symmetric Laue exact Bragg the product A_g_F(z_a) * A_g_R(z_a)
-        # is constant in z_a (= env_in); see the master_plan II.7
-        # z-cancellation discussion.  The correction is visible at off-Bragg
-        # detector pixels, in asymmetric Laue, and in thick absorbing
-        # crystals near the Borrmann condition.
+        # Legacy distorted-wave variant (master_plan II.7).  The default
+        # forward_only path is already the exact Lippmann-Schwinger form
+        # (interior field sampled at every atom, free-space Green function to
+        # the detector), so this product form double counts the exit-side
+        # coupling; it is kept for comparison only.
         dyn_mode_str = str(dynamical_mode or "forward_only").lower().strip()
         if dyn_mode_str not in ("forward_only", "full"):
             warnings.warn(
                 f"[atomic_scattering_dynamical] unknown dynamical_mode="
                 f"{dynamical_mode!r}; defaulting to 'forward_only'.")
             dyn_mode_str = "forward_only"
-
         if dyn_mode_str == "full" and M > 1 and thickness_A > 0.0 and dz_A > 0.0:
-            # Central detector direction k_out_central, used as the virtual
-            # source direction for the reciprocal multislice.  Taking the
-            # geometric centre pixel minimises the per-output-direction
-            # sampling error over a compact detector ROI.  A wide ROI needs
-            # several calls on different detector crops, combined by the
-            # caller; multi-direction interpolation is not implemented.
+            warnings.warn(
+                "[atomic_scattering_dynamical] dynamical_mode='full' is a "
+                "legacy distorted-wave product form; 'forward_only' is the "
+                "exact Lippmann-Schwinger path.")
             mp_h = np.asarray(detector.pixel_coordinates)
             cidx_pix = (Nz // 2) * Ny + (Ny // 2)
             cx_A = float(mp_h[0, cidx_pix])
@@ -4118,9 +4472,6 @@ class beam(logging):
                 k_out_central = beam_info[0]["k_vec"].astype(np.float64) + \
                                 np.asarray(beam_info[1]["G"], dtype=np.float64)
 
-            # Reciprocal beam set: each channel is centred on k_in_recip +
-            # g_m, with k_in_recip = -k_out_central.  The chi maps are reused
-            # unchanged, per Lorentz reciprocity; not chi -> chi*.
             beam_info_recip = []
             for m_idx in range(M):
                 G_m = np.asarray(beam_info[m_idx]["G"], dtype=np.float64)
@@ -4133,17 +4484,12 @@ class beam(logging):
                     "excitation_error": 0.0,
                     "cos_theta": cos_theta_recip,
                 })
+            obliquity_r, dc_rate_r, _, _ = _beam_geometry(beam_info_recip)
 
-            # Initial envelope for the reciprocal pass: unit plane wave in
-            # the forward (m=0) reciprocal channel, zero in the others.  The
-            # pass marches backward from z = thickness_A toward z = 0, so the
-            # "initial" envelope is the entrance condition at the exit face.
             initial_env_recip = [cp.ones((NyB, NzB), dtype=cp.complex64)]
             for _m in range(1, M):
                 initial_env_recip.append(cp.zeros((NyB, NzB), dtype=cp.complex64))
 
-            # Allocate a separate per-chunk buffer for the reciprocal-pass
-            # amplitudes A_g_R; combine them with A_g_F afterwards.
             atom_M_amps_recip = {
                 cid: np.zeros((per_chunk_tables[cid]["N_total"], M),
                               dtype=np.complex64)
@@ -4156,16 +4502,21 @@ class beam(logging):
                 apply_propagation=apply_propagation,
                 slice_iter_reverse=True,
                 initial_envelope=initial_env_recip,
+                obliquity=obliquity_r,
+                periodic=periodic,
+                dc_phase=[r * dz_A for r in dc_rate_r],
+                record=None,
+                spectral_taper=spectral_taper,
             )
-
-            # Combine: A_g[a, m] <- A_g_F[a, m] * A_g_R[a, m] elementwise.
-            # The Stage-4 kernel ingests the combined buffer unchanged.
             for cid in chunk_ids:
                 atom_M_amps_per_chunk[cid] *= atom_M_amps_recip[cid]
             del atom_M_amps_recip
             del initial_env_recip
             cp.get_default_memory_pool().free_all_blocks()
 
+        if diag is not None and diag.get("store_atom_amps", False):
+            diag["atom_M_amps_per_chunk"] = atom_M_amps_per_chunk
+            diag["per_chunk_tables"] = per_chunk_tables
 
         # ---------------- 7. Per-chunk LS far-field kernel pass ------------
         # The LS step runs one chunk at a time so the per-atom GPU buffers
@@ -4183,8 +4534,12 @@ class beam(logging):
             f0_zero_lookup[el_sym] = float(
                 f0p[5] + f0p[0] + f0p[1] + f0p[2] + f0p[3] + f0p[4]
             )
+        # Beam.py propagates exp(+i k.r) (exp(-i w t)); in that convention
+        # the absorbing atomic factor is f0 + f' - i f'', the same sign the
+        # chi_g deposition and the M=1 transmission use.  The channels
+        # interfere, so the LS factor must share the convention.
         for el_sym, tbl in db_f1f2.items():
-            anom_lookup[el_sym] = self.get_f1f2_from_params(self._energy, tbl)
+            anom_lookup[el_sym] = np.conj(self.get_f1f2_from_params(self._energy, tbl))
 
         # Build kernel with this specific M (cached by build_interaction_kernel)
         if not hasattr(self, "_phase_tol_rad"):
