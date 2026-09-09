@@ -1,0 +1,39 @@
+# MOSAIC core runtime -- CPU-only install works out of the box.
+#
+#   pip install -r requirements.txt
+#
+# Python 3.10+.  A C compiler must be on PATH (MSVC Build Tools on Windows,
+# gcc/clang elsewhere): the CPU kernels are compiled at runtime by cffi.
+#
+# GUI:  pip install -r requirements-gui.txt
+# Dev:  pip install -r requirements-dev.txt
+# GPU:  see the CuPy note at the bottom of this file.
+
+numpy>=1.24
+scipy>=1.10
+pandas>=2.0
+matplotlib>=3.7
+pymatgen>=2023.9.10
+cffi>=1.15
+psutil>=5.9
+
+# --- Optional -------------------------------------------------------------
+# h5py       HDF5 storage for large experiments
+# pyvista    3D rendering of dislocation networks (Defects.plot_network)
+# Both are guarded imports; the code degrades gracefully without them.
+h5py>=3.8
+pyvista>=0.42
+
+# --- GPU (optional, install manually) -------------------------------------
+# CuPy wheels are CUDA-version specific, so no wheel is pinned here.  Every
+# GPU path falls back to NumPy when CuPy is absent.  Pick one:
+#
+#   pip install cupy-cuda11x    # CUDA 11.x
+#   pip install cupy-cuda12x    # CUDA 12.x
+#   pip install cupy-cuda13x    # CUDA 13.x
+#
+# No CUDA toolkit is needed -- kernels compile through NVRTC in the wheel.
+
+# Developed against: numpy 2.1.3, scipy 1.15.1, pandas 2.2.3, matplotlib 3.10.0,
+# pymatgen 2025.1.24, cffi 1.17.1, psutil 6.1.0, h5py 3.12.1, pyvista 0.46.4,
+# cupy-cuda13x 13.6.0, Python 3.10.11.

@@ -1,0 +1,20 @@
+# MOSAIC graphical interface (python -m gui).
+#
+#   pip install -r requirements-gui.txt
+#
+# Includes the core runtime.
+
+-r requirements.txt
+
+PySide6>=6.5
+
+# 3D viewport (gui/viewers/viewport_3d.py).  Guarded: the GUI starts without
+# these, but 3D visualisation is disabled.
+vispy>=0.14
+PyOpenGL>=3.1
+
+# Detector image import (gui/dialogs/load_data_dialog.py).  Guarded per format.
+Pillow>=10.0   # TIFF
+fabio>=2023.4  # CBF and other crystallographic formats
+
+# Developed against: PySide6 6.10.1, vispy 0.15.2, PyOpenGL 3.1.9, Pillow 11.1.0.

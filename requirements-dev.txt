@@ -1,0 +1,13 @@
+# Test suite and figure/slide generation for scripts/.
+#
+#   pip install -r requirements-dev.txt
+
+-r requirements-gui.txt
+
+pytest>=7.4
+pytest-qt>=4.2      # GUI tests
+
+python-pptx>=0.6.23 # scripts/paper1, scripts/capabilities slide builders
+lxml>=4.9           # raw XML edits on top of python-pptx
+
+# Developed against: pytest 9.0.2, pytest-qt 4.5.0, python-pptx 1.0.2, lxml 6.1.1.
