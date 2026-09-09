@@ -15,6 +15,7 @@ Repository: https://github.com/dluccioni/MOSAIC
 - [Installation](#installation)
   - [Graphical Interface](#graphical-interface)
 - [Dependencies](#dependencies)
+- [Machine Requirements](#machine-requirements)
 - [Architecture Overview](#architecture-overview)
 - [Detailed Modules](#detailed-modules)
   - [Crystal](#1-crystal-module)
@@ -100,8 +101,12 @@ Crystal → Sample → [Defects/Deformation] → Stage → Beam → Detector →
 ```bash
 git clone https://github.com/dluccioni/MOSAIC.git
 cd MOSAIC
-pip install numpy cupy pymatgen matplotlib scipy pandas cffi h5py pyvista
+pip install -r requirements.txt
 ```
+
+This is a working CPU-only install. Add GPU acceleration below. A C compiler
+must be on PATH (MSVC Build Tools on Windows, gcc/clang elsewhere) because the
+CPU kernels are compiled at runtime by cffi.
 
 ### GPU Acceleration (Recommended)
 
@@ -120,7 +125,7 @@ pip install cupy-cuda12x
 The simulator automatically falls back to NumPy when CuPy is unavailable:
 
 ```bash
-pip install numpy pymatgen matplotlib scipy pandas cffi h5py
+pip install -r requirements.txt
 ```
 
 ### Graphical Interface
@@ -128,7 +133,7 @@ pip install numpy pymatgen matplotlib scipy pandas cffi h5py
 A PySide6 GUI wraps the same modules. From the repository root:
 
 ```bash
-pip install PySide6
+pip install -r requirements-gui.txt
 python -m gui
 ```
 
@@ -147,11 +152,81 @@ See [gui/QUICKSTART.md](gui/QUICKSTART.md) for the workflow.
 | `scipy`      | Numerical geometry (ConvexHull, interpolation) | Yes      |
 | `pandas`     | Tabular handling of scattering factor data     | Yes      |
 | `cffi`       | C extension compilation for CPU kernels        | Yes      |
+| `psutil`     | Host memory and CPU probing for the hardware profile | Yes |
 | `h5py`       | HDF5 storage for large experiments             | No       |
 | `pyvista`    | 3D visualization of dislocation networks       | No       |
 | `PySide6`    | Graphical interface (`python -m gui`)          | No       |
+| `vispy`      | 3D viewport in the GUI (with `PyOpenGL`)       | No       |
+| `Pillow`     | TIFF detector images in the GUI loader         | No       |
+| `fabio`      | CBF detector images in the GUI loader          | No       |
 
 *Falls back to NumPy automatically if not installed.
+
+---
+
+## Machine Requirements
+
+The code adapts its memory use and launch sizes to the machine it runs on
+(`hardware.py`): chunks in flight, sub-chunk sizes, thread counts and cache
+sizes are derived from the free host and device memory at run time, and every
+kernel launch is kept under the display-driver watchdog on Windows and desktop
+Linux. Nothing needs configuring on a typical workstation.
+
+| | Minimum | Tested |
+|---|---|---|
+| RAM | 16 GB | 64 GB |
+| GPU | any CUDA device with 4 GB, or none (CPU path) | RTX 4090, 24 GB |
+| CUDA | a driver for the CuPy wheel you install (`cupy-cuda12x` reaches back to Maxwell); no toolkit is needed, kernels compile through NVRTC | driver 596, CUDA 13 wheel |
+| CPU path | a C compiler (MSVC Build Tools, gcc, Xcode command line tools) for the C kernel; without one a NumPy kernel runs | MSVC 2022 |
+| OS | Windows 10/11, Linux | Windows 11 |
+
+Measured on the tested machine (kinematic engine, 250k atoms, 10 keV, 0.1 m):
+
+| | 512 x 512 end to end | best end to end (1024 x 1024) | kernel only |
+|---|---|---|---|
+| fast kernel | 4.6e11 atom px/s | 6.5e11 | 7.7e11 on production launches; 1.0e12 polarised, 5.8e11 unpolarised on the standalone probe |
+| general kernel | 2.1e11 | 2.35e11 | 2.5e11 on production launches; 2.16e11 on ring detectors, saturated at 1.3M px |
+| CPU C kernel, 16 threads | about 1e8 on a small case, 1.8e7 per thread on a 256 x 256 case | | |
+
+Kernel-only rates come from `scripts/Tier A/fast_validate.py speed [pol]` and
+`scripts/capabilities/benchmark_gpu.py --best`; end-to-end rates from
+`python hardware.py calibrate`, which stores both. A CPU-only machine runs
+every feature but is three to four orders of magnitude slower on the
+scattering step; `Experiment.scan_nD` prints a run-time estimate before it
+starts.
+
+### Calibration
+
+```bash
+python hardware.py report       # the profile the code sees
+python hardware.py calibrate    # 2-3 min, GPU idle; stored under ~/.mosaic/calibration/
+```
+
+Calibration measures kernel throughput, memory per atom and transfer rates on
+your machine. The launch sizes, the multi-GPU split and the run-time estimate
+use it; without it conservative defaults apply and the live launch timings
+take over after the first few launches. The GUI shows the same information in
+its Hardware panel.
+
+### Overrides
+
+| Variable | Effect |
+|---|---|
+| `MOSAIC_DEVICES=0,2` | CUDA devices to use (default: all) |
+| `MOSAIC_GPU_MEM_LIMIT=4G` | cap the device memory pool (also emulates a smaller card) |
+| `MOSAIC_HOST_MEM_LIMIT=16G` | pretend the machine has this much RAM |
+| `MOSAIC_RESERVE=2G` | host memory kept free (default: the larger of 2 GB and 12 %) |
+| `MOSAIC_LAUNCH_CAP_S=0.5` | seconds per kernel launch; `0` disables the cap |
+| `MOSAIC_CPU_THREADS=8` | worker threads on the CPU path |
+| `MOSAIC_CHUNK_CACHE=0` | disable the host chunk cache |
+| `MOSAIC_CUDA_BACKEND=nvcc` | compile with nvcc instead of NVRTC (debugging) |
+| `SAMPLE_STREAMS_PER_GPU`, `BEAM_STREAMS_PER_GPU` | pin stream counts (otherwise derived) |
+
+Results are reproducible on one machine. Across machines they agree to the
+single-precision floor (a few 1e-6 rad in phase), because launch partitions,
+compiler versions and GPU architectures round differently; pin
+`MOSAIC_LAUNCH_CAP_S=0` and `beam._scatter_chunk_override` for bit-for-bit
+comparisons between runs of different sizes.
 
 ---
 
