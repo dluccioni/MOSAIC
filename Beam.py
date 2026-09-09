@@ -3563,7 +3563,8 @@ class beam(logging):
     # _two_sum_fp32 so atoms at sample-scale (~mm) positions still get
     # sub-voxel weights at FP32 precision.
     # -------------------------------------------------------------------------
-    def _build_atom_table_for_multislice(self, sample, stage, edges_A, n_final):
+    def _build_atom_table_for_multislice(self, sample, stage, edges_A, n_final,
+                                         only_chunks=None):
         """
         Build per-chunk FP32-robust atom tables for the multislice + LS pipeline.
 
@@ -3582,6 +3583,8 @@ class beam(logging):
             stage: Stage with rotation (3x3) and translation (3,) in Angstrom.
             edges_A: (n_final + 1,) array of slice depth edges in Angstrom.
             n_final: Number of slices.
+            only_chunks: optional iterable of chunk ids to build (default:
+                all).  The streaming LS pass calls this one chunk at a time.
 
         Returns:
             dict mapping ``cid`` (int chunk id, 1-indexed) to a per-chunk
@@ -3620,7 +3623,9 @@ class beam(logging):
         N_total_all = 0
 
         chunk_total = int(sample.chunk_total or 0)
-        for cid in range(1, chunk_total + 1):
+        if only_chunks is None:
+            only_chunks = range(1, chunk_total + 1)
+        for cid in only_chunks:
             spc_host = sample.load_chunk_species(cid, use_gpu=False)
             pos_host = sample.load_chunk_positions(cid, use_gpu=False).astype(np.float32)
             if pos_host.size == 0:
@@ -3724,71 +3729,8 @@ class beam(logging):
         }
         return per_chunk
 
-    def _sample_envelopes_at_atoms_inplace(
-        self, E_beams_gpu, iu_int, iv_int, iu_frac, iv_frac,
-        out_M_amps_slice, NyB, NzB, periodic=False,
-        E_prev_gpu=None, s_frac=None,
-    ):
-        """
-        Bilinear-interpolate the M envelope wavefields at atom positions.
-
-        Consumes the FP32-robust pre-split (int, frac) coordinate schema from
-        ``_build_atom_table_for_multislice``.  Atoms outside the grid are
-        zeroed, or wrapped when ``periodic`` (grid treated as a periodic
-        transverse cell).  Modifies ``out_M_amps_slice`` in place.
-
-        Args:
-            E_beams_gpu: list of M CuPy complex64 arrays (NyB, NzB).
-            iu_int, iv_int: (N_atoms_in_slice,) int64 voxel indices.
-            iu_frac, iv_frac: (N_atoms_in_slice,) float32 weights in [0, 1).
-            out_M_amps_slice: (N_atoms_in_slice, M) numpy complex64 (modified).
-            NyB, NzB: grid dimensions.
-            periodic: wrap indices modulo the grid instead of zeroing.
-            E_prev_gpu, s_frac: optional slice-entrance fields and per-atom
-                fractional depth in the slice; the sample is then the linear
-                interpolation (1 - s) * E_prev + s * E at the atom's depth
-                instead of the slice-exit value.
-        """
-        M = len(E_beams_gpu)
-        if periodic:
-            iy0 = np.mod(iu_int, NyB)
-            iz0 = np.mod(iv_int, NzB)
-            iy1 = np.mod(iy0 + 1, NyB)
-            iz1 = np.mod(iz0 + 1, NzB)
-            in_grid = None
-        else:
-            in_grid = ((iu_int >= 0) & (iu_int < NyB - 1) &
-                       (iv_int >= 0) & (iv_int < NzB - 1))
-            iy0 = np.clip(iu_int, 0, NyB - 2)
-            iz0 = np.clip(iv_int, 0, NzB - 2)
-            iy1 = iy0 + 1
-            iz1 = iz0 + 1
-        fy = iu_frac
-        fz = iv_frac
-
-        def _bilinear(E_m):
-            v00 = E_m[iy0, iz0]
-            v10 = E_m[iy1, iz0]
-            v01 = E_m[iy0, iz1]
-            v11 = E_m[iy1, iz1]
-            return (v00 * (1.0 - fy) * (1.0 - fz)
-                    + v10 * fy * (1.0 - fz)
-                    + v01 * (1.0 - fy) * fz
-                    + v11 * fy * fz)
-
-        for m_idx in range(M):
-            interp = _bilinear(cp.asnumpy(E_beams_gpu[m_idx]))
-            if E_prev_gpu is not None and s_frac is not None:
-                prev = _bilinear(cp.asnumpy(E_prev_gpu[m_idx]))
-                interp = prev + s_frac * (interp - prev)
-            interp = interp.astype(np.complex64, copy=False)
-            if in_grid is not None:
-                interp[~in_grid] = 0.0
-            out_M_amps_slice[:, m_idx] = interp
-
-    def _run_multislice_with_sampling(
+    def _run_multislice_store(
         self, chi_maps, beam_info, transmission_k_A, dz_A, n_final,
-        per_chunk_tables, atom_M_amps_per_chunk,
         NyB, NzB, M, thickness_A,
         apply_propagation=True,
         slice_iter_reverse=False,
@@ -3798,66 +3740,62 @@ class beam(logging):
         dc_phase=None,
         record=None,
         spectral_taper=None,
+        host_limit_bytes=(8 << 30),
     ):
         """
-        Stage-2 multislice driver with inline Stage-3 envelope sampling.
+        Pass 1 of the dynamical path: multislice through the chi maps, storing
+        the M envelope fields at every slice boundary.
 
-        Implements Eq. (9-11) of the dynamical-method plan. Iterates the
-        Lie-Trotter split-step transmission + ASP propagation through the
-        crystal, sampling envelopes at atom positions inside each slice as
-        they are encountered.
+        Store layout ``(n_final + 1, M, NyB, NzB)`` complex64; boundary b is
+        the plane ``edges_A[b]``.  Forward pass: boundary 0 holds the incident
+        field, boundary k + 1 the field after slice k.  Reverse pass: boundary
+        n_final holds ``initial_envelope``, boundary k the field after slice k
+        has been traversed backwards.  Kept in RAM when it fits
+        ``host_limit_bytes``, else in a NumPy memmap (.npy) in the temp
+        directory: sequential slice-order writes here, chunk-local reads in
+        pass 2.  Size is slices x grid, independent of the atom count.
 
-        Forward semantics (slice_iter_reverse=False):
-            Loop k = 0, 1, ..., n_final - 1.
-            Per slice: P(+dz/2) T(+dz, chi) P(+dz/2) (Strang), then sample
-            atoms in slice k (depth-interpolated between the slice faces).
-            Initial condition: E_0 = self._beam_E0_map (forward beam = unity),
-            E_m = 0 for m > 0, unless initial_envelope is provided.
-
-        Reverse semantics (slice_iter_reverse=True), used by the reciprocal
-        multislice for output-side correction (master_plan II.7, Lorentz
-        reciprocity):
-            Loop k = n_final - 1, n_final - 2, ..., 0.
-            Per slice: P(-dz/2) T(+dz, chi) P(-dz/2), then sample atoms in
-            slice k.
-            chi maps are the same as forward, with no conjugation: Lorentz
-            reciprocity in absorbing media uses the symmetric, non-Hermitian
-            structure of the Helmholtz operator, and chi -> chi* is the wrong
-            time-reversal duality, giving the gain-medium inverse.  Round-trip
-            error on forward + physical-backward in symmetric mode: 0.16%.
-            initial_envelope must be supplied (the entrance wave at the EXIT
-            face of the crystal, in the -k_out direction).
+        Per slice: Strang split P(dz/2) T(dz, chi) P(dz/2); P is the
+        angular-spectrum step or, in the column approximation, the scalar
+        excitation-error phase ``dc_phase`` (k_t = 0 part of the propagator).
+        Second order in dz; the first-order T.P form left every sampled E_h
+        with half a slice of excitation-error phase, shifting rocking curves
+        by ~dc*dz/2.  Reverse pass: same product with the sign of the step
+        flipped; chi maps are not conjugated (Lorentz reciprocity in absorbing
+        media uses the symmetric, non-Hermitian Helmholtz operator; chi ->
+        chi* is the gain-medium inverse; round-trip error 0.16 %).
 
         Args:
-            chi_maps: dict (a, b) -> list of n_final complex64 NumPy arrays
-                each shaped (NyB, NzB).  Voxel-density susceptibility maps
-                from _build_structure_factor_maps_gpu(born_convention=True).
-            beam_info: list of M beam descriptors (provides cos_theta for
-                the propagation step).
-            transmission_k_A: float, transmission-step phase prefactor
-                (= pi / lambda * dz_A for born-convention chi maps).
-            dz_A: float, slice thickness in Angstrom (always positive; the
-                helper handles sign internally based on slice_iter_reverse).
-            n_final: int, number of slices.
-            per_chunk_tables: dict cid -> table with iu_int, iv_int, iu_frac,
-                iv_frac, slice_starts (built by _build_atom_table_for_multislice).
-            atom_M_amps_per_chunk: dict cid -> (N_chunk, M) complex64 array
-                (modified in-place by Stage 3).
-            NyB, NzB: int, beam-grid dimensions.
-            M: int, number of beams.
-            thickness_A: float, total crystal thickness in Angstrom.
-            apply_propagation: if True, apply ASP step (default).  Disabled
-                automatically for thickness-degenerate cases.
-            slice_iter_reverse: if True, run the physical-backward variant
-                described above.
-            initial_envelope: optional list of M CuPy complex64 arrays of
-                shape (NyB, NzB), used as the initial condition.  If None,
-                defaults to (self._beam_E0_map, 0, 0, ...).
+            chi_maps: dict (a, b) -> list of n_final complex64 arrays
+                (NyB, NzB), born_convention chi maps.
+            beam_info: list of M beam descriptors.
+            transmission_k_A: transmission-step phase prefactor.
+            dz_A: slice thickness (positive; sign handled internally).
+            initial_envelope: optional list of M (NyB, NzB) arrays; default
+                (self._beam_E0_map, 0, ...).
+            record: optional diagnostics dict: appends ``depth_power`` per
+                slice, ``envelopes`` per slice when ``store_all``,
+                ``row_envelopes`` (one e1-row per slice) when ``store_row`` is
+                an index, and sets ``exit_envelopes``.
 
         Returns:
-            None.  atom_M_amps_per_chunk modified in-place.
+            (store, path): ``store`` is the (n_final + 1, M, NyB, NzB) host
+            array; ``path`` is the memmap file to delete when done, or None.
         """
-        chunk_ids = per_chunk_tables["_meta"]["chunk_ids"]
+        shape = (int(n_final) + 1, int(M), int(NyB), int(NzB))
+        nbytes = int(np.prod(shape)) * 8
+        store_path = None
+        if nbytes <= int(host_limit_bytes):
+            store = np.empty(shape, dtype=np.complex64)
+        else:
+            import tempfile
+            fd, store_path = tempfile.mkstemp(prefix="mosaic_env_", suffix=".npy")
+            os.close(fd)
+            store = np.lib.format.open_memmap(store_path, mode="w+",
+                                              dtype=np.complex64, shape=shape)
+            self._log("normal",
+                      f"[beam] envelope store on disk: {store_path} "
+                      f"({nbytes / 1e9:.1f} GB)")
 
         # Initial envelope state on GPU
         if initial_envelope is None:
@@ -3876,47 +3814,37 @@ class beam(logging):
                 else:
                     E_beams_gpu.append(cp.asarray(em, dtype=cp.complex64))
 
-        # Per-step propagation distance (signed for reverse pass)
+        def _put(bnd):
+            for m_idx in range(M):
+                store[bnd, m_idx] = cp.asnumpy(E_beams_gpu[m_idx])
+
+        _put(n_final if slice_iter_reverse else 0)
+
         propagate_ok = bool(apply_propagation) and (thickness_A > 0.0) and (dz_A > 0.0)
         prop_dz_A = -dz_A if slice_iter_reverse else dz_A
-
-        # Slice iteration order
         slice_order = range(n_final - 1, -1, -1) if slice_iter_reverse else range(n_final)
+
+        def _half_prop():
+            if propagate_ok:
+                self._beam_propagation_step_gpu(
+                    E_beams_gpu, 0.5 * prop_dz_A, beam_info, periodic=periodic,
+                    spectral_taper=spectral_taper)
+            elif dc_phase is not None:
+                sgn = -1.0 if slice_iter_reverse else 1.0
+                for m_idx in range(M):
+                    E_beams_gpu[m_idx] *= np.complex64(
+                        np.exp(1j * sgn * 0.5 * float(dc_phase[m_idx])))
 
         for k in slice_order:
             chi_slice = {key: cp.asarray(chi_maps[key][k], dtype=cp.complex64)
                          for key in chi_maps}
-            # Slice-entrance fields, for depth interpolation at the atoms.
-            E_prev_gpu = [E.copy() for E in E_beams_gpu]
-
-            # Symmetric (Strang) split-step per slice:
-            #     P(dz/2) . T(dz, chi) . P(dz/2)
-            # where P is the angular-spectrum step or, in the column
-            # approximation, the scalar excitation-error phase dc_phase
-            # (the k_t = 0 part of the propagator).  Second order in dz: the
-            # first-order T.P form left every sampled E_h with a constant
-            # phase offset of half a slice of excitation error, which shifts
-            # rocking curves by ~dc*dz/2.  The reverse pass runs the same
-            # symmetric product with the sign of the step flipped.
-            def _half_prop():
-                if propagate_ok:
-                    self._beam_propagation_step_gpu(
-                        E_beams_gpu, 0.5 * prop_dz_A, beam_info, periodic=periodic,
-                        spectral_taper=spectral_taper)
-                elif dc_phase is not None:
-                    sgn = -1.0 if slice_iter_reverse else 1.0
-                    for m_idx in range(M):
-                        E_beams_gpu[m_idx] *= np.complex64(
-                            np.exp(1j * sgn * 0.5 * float(dc_phase[m_idx])))
-
             _half_prop()
             self._beam_transmission_step_gpu(
-                E_beams_gpu, chi_slice, transmission_k_A,
-                obliquity=obliquity)
+                E_beams_gpu, chi_slice, transmission_k_A, obliquity=obliquity)
             _half_prop()
-
             del chi_slice
-            cp.get_default_memory_pool().free_all_blocks()
+
+            _put(k if slice_iter_reverse else k + 1)
 
             if record is not None:
                 record.setdefault("depth_power", []).append(
@@ -3924,41 +3852,100 @@ class beam(logging):
                 if record.get("store_all", False):
                     record.setdefault("envelopes", []).append(
                         [cp.asnumpy(E) for E in E_beams_gpu])
-
-            # Sample envelopes at atoms in slice k of every chunk holding
-            # atoms there.  Same call for forward and reverse; sampling runs
-            # after the slice's operations have been applied.
-            for cid in chunk_ids:
-                tbl = per_chunk_tables[cid]
-                a_start = int(tbl["slice_starts"][k])
-                a_end = int(tbl["slice_starts"][k + 1])
-                if a_end <= a_start:
-                    continue
-                s_frac = tbl.get("s_frac")
-                if s_frac is not None:
-                    s_frac = s_frac[a_start:a_end]
-                    if slice_iter_reverse:
-                        # reverse pass enters the slice at its far edge
-                        s_frac = 1.0 - s_frac
-                self._sample_envelopes_at_atoms_inplace(
-                    E_beams_gpu,
-                    tbl["iu_int"][a_start:a_end],
-                    tbl["iv_int"][a_start:a_end],
-                    tbl["iu_frac"][a_start:a_end],
-                    tbl["iv_frac"][a_start:a_end],
-                    atom_M_amps_per_chunk[cid][a_start:a_end, :],
-                    NyB, NzB, periodic=periodic,
-                    E_prev_gpu=E_prev_gpu, s_frac=s_frac,
-                )
-            del E_prev_gpu
+                row = record.get("store_row", None)
+                if row is not None:
+                    # one transverse row (axis 0 = e1/u index) per slice: the
+                    # section of the field without the full 3-D record
+                    record.setdefault("row_envelopes", []).append(
+                        [cp.asnumpy(E[int(row)]) for E in E_beams_gpu])
 
         if record is not None:
             record["exit_envelopes"] = [cp.asnumpy(E) for E in E_beams_gpu]
 
-        # Free envelope grids
         for _i in range(len(E_beams_gpu)):
             del E_beams_gpu[0]
         cp.get_default_memory_pool().free_all_blocks()
+        if store_path is not None:
+            store.flush()
+        return store, store_path
+
+    def _sample_envelopes_from_store(
+        self, store, tbl, n_final, NyB, NzB, M, periodic=False, reverse=False,
+    ):
+        """
+        Pass 2 sampler: gather the stored slice fields at one chunk's atoms.
+
+        Bilinear in the transverse plane (FP32-robust (int, frac) voxel
+        coordinates from ``_build_atom_table_for_multislice``), linear in
+        depth between the slice-entrance and slice-exit boundaries at the
+        atom's ``s_frac``.  Atoms outside the grid are zeroed, or wrapped when
+        ``periodic``.  Runs on the current device; only the boundaries touched
+        by the chunk are uploaded.
+
+        Args:
+            store: (n_final + 1, M, NyB, NzB) host array from
+                ``_run_multislice_store``.
+            tbl: one chunk's table (atoms sorted by slice).
+            reverse: store written by a reverse pass; the entrance boundary of
+                slice k is then k + 1 and the depth fraction is 1 - s_frac.
+
+        Returns:
+            (N_chunk, M) complex64 CuPy array, in the table's atom order.
+        """
+        N = int(tbl["N_total"])
+        amps = cp.zeros((N, M), dtype=cp.complex64)
+        if N == 0:
+            return amps
+        iu_all = cp.asarray(tbl["iu_int"])
+        iv_all = cp.asarray(tbl["iv_int"])
+        fu_all = cp.asarray(tbl["iu_frac"], dtype=cp.float32)
+        fv_all = cp.asarray(tbl["iv_frac"], dtype=cp.float32)
+        s_all = cp.asarray(tbl["s_frac"], dtype=cp.float32)
+        if reverse:
+            s_all = 1.0 - s_all
+        starts = tbl["slice_starts"]
+        for k in range(int(n_final)):
+            a_i, b_i = int(starts[k]), int(starts[k + 1])
+            if b_i <= a_i:
+                continue
+            b_prev, b_new = (k + 1, k) if reverse else (k, k + 1)
+            E_prev = cp.asarray(store[b_prev])
+            E_new = cp.asarray(store[b_new])
+            iu = iu_all[a_i:b_i]
+            iv = iv_all[a_i:b_i]
+            fu = fu_all[a_i:b_i]
+            fv = fv_all[a_i:b_i]
+            sf = s_all[a_i:b_i]
+            if periodic:
+                iy0 = iu % NyB
+                iz0 = iv % NzB
+                iy1 = (iy0 + 1) % NyB
+                iz1 = (iz0 + 1) % NzB
+                in_grid = None
+            else:
+                in_grid = ((iu >= 0) & (iu < NyB - 1) & (iv >= 0) & (iv < NzB - 1))
+                iy0 = cp.clip(iu, 0, NyB - 2)
+                iz0 = cp.clip(iv, 0, NzB - 2)
+                iy1 = iy0 + 1
+                iz1 = iz0 + 1
+            w00 = (1.0 - fu) * (1.0 - fv)
+            w10 = fu * (1.0 - fv)
+            w01 = (1.0 - fu) * fv
+            w11 = fu * fv
+
+            def _bilinear(E_m):
+                return (E_m[iy0, iz0] * w00 + E_m[iy1, iz0] * w10
+                        + E_m[iy0, iz1] * w01 + E_m[iy1, iz1] * w11)
+
+            for m_idx in range(M):
+                v_prev = _bilinear(E_prev[m_idx])
+                v_new = _bilinear(E_new[m_idx])
+                v = v_prev + sf * (v_new - v_prev)
+                if in_grid is not None:
+                    v = cp.where(in_grid, v, 0.0)
+                amps[a_i:b_i, m_idx] = v.astype(cp.complex64)
+            del E_prev, E_new
+        return amps
 
     def atomic_scattering_dynamical(self, sample, detector, stage,
                                     crystal=None,
@@ -4399,38 +4386,12 @@ class beam(logging):
             if diag.get("store_chi", False):
                 diag["chi_maps"] = chi_maps
 
-        # ---------------- 4. Initial envelopes are set inside
-        #                      _run_multislice_with_sampling. ---------------
-
-        # ---------------- 5. FP32-robust per-chunk atom tables -------------
-        per_chunk_tables = self._build_atom_table_for_multislice(
-            sample, stage, edges_A, n_final)
-        if per_chunk_tables is None:
-            if offset is not None:
-                final_result -= offset
-            return final_result
-
-        chunk_ids = per_chunk_tables["_meta"]["chunk_ids"]
-        N_total = int(per_chunk_tables["_meta"]["N_total_all"])
-
-        # Per-chunk M-vector amplitudes (host-resident).  Each buffer is at
-        # most ~M * (chunk atom count) * 8 bytes, ~16 MB at M=2 and 1M atoms.
-        # Host footprint is the same ~M * N_total * 8 bytes a single
-        # concatenated buffer would take; splitting it lets the multislice
-        # and LS steps below work one chunk at a time and never put the full
-        # array on the GPU.
-        atom_M_amps_per_chunk = {
-            cid: np.zeros((per_chunk_tables[cid]["N_total"], M),
-                          dtype=np.complex64)
-            for cid in chunk_ids
-        }
-
-        # ---------------- 6. Multislice loop (Lie-Trotter split-step) ------
-        # Forward pass: builds A_g_F (input-side dynamical illumination at
-        # every atom) into atom_M_amps_per_chunk via inline Stage-3 sampling.
-        self._run_multislice_with_sampling(
+        # ---------------- 4/5. Pass 1: multislice -> envelope store ---------
+        # The slice fields are stored at every slice boundary (slices x grid,
+        # independent of the atom count); the atoms are streamed against them
+        # in pass 2 below.  No per-atom state for the whole sample is held.
+        env_store, env_path = self._run_multislice_store(
             chi_maps, beam_info, transmission_k_A, dz_A, n_final,
-            per_chunk_tables, atom_M_amps_per_chunk,
             NyB, NzB, M, thickness_A,
             apply_propagation=apply_propagation,
             slice_iter_reverse=False,
@@ -4441,8 +4402,9 @@ class beam(logging):
             record=diag,
             spectral_taper=spectral_taper,
         )
+        env_store_R, env_path_R = None, None
 
-        # ---------------- 6b. Reciprocal multislice (dynamical_mode="full") -
+        # ---------------- 5b. Reciprocal multislice (dynamical_mode="full") -
         # Legacy distorted-wave variant (master_plan II.7).  The default
         # forward_only path is already the exact Lippmann-Schwinger form
         # (interior field sampled at every atom, free-space Green function to
@@ -4489,15 +4451,8 @@ class beam(logging):
             initial_env_recip = [cp.ones((NyB, NzB), dtype=cp.complex64)]
             for _m in range(1, M):
                 initial_env_recip.append(cp.zeros((NyB, NzB), dtype=cp.complex64))
-
-            atom_M_amps_recip = {
-                cid: np.zeros((per_chunk_tables[cid]["N_total"], M),
-                              dtype=np.complex64)
-                for cid in chunk_ids
-            }
-            self._run_multislice_with_sampling(
+            env_store_R, env_path_R = self._run_multislice_store(
                 chi_maps, beam_info_recip, transmission_k_A, dz_A, n_final,
-                per_chunk_tables, atom_M_amps_recip,
                 NyB, NzB, M, thickness_A,
                 apply_propagation=apply_propagation,
                 slice_iter_reverse=True,
@@ -4508,20 +4463,12 @@ class beam(logging):
                 record=None,
                 spectral_taper=spectral_taper,
             )
-            for cid in chunk_ids:
-                atom_M_amps_per_chunk[cid] *= atom_M_amps_recip[cid]
-            del atom_M_amps_recip
             del initial_env_recip
             cp.get_default_memory_pool().free_all_blocks()
 
-        if diag is not None and diag.get("store_atom_amps", False):
-            diag["atom_M_amps_per_chunk"] = atom_M_amps_per_chunk
-            diag["per_chunk_tables"] = per_chunk_tables
+        chunk_ids = list(range(1, int(sample.chunk_total or 0) + 1))
 
-        # ---------------- 7. Per-chunk LS far-field kernel pass ------------
-        # The LS step runs one chunk at a time so the per-atom GPU buffers
-        # (positions, M-vector amplitudes, form factors, k-vectors) are
-        # bounded by chunk size, not by N_total.
+        # ---------------- 6. LS kernel set-up (constant across chunks) -----
 
         db_f0 = self.parse_f0_db_all('f0_WaasKirf.dat')
         db_f1f2 = self.parse_f1f2_db_all('f1f2_CromerLiberman.dat')
@@ -4660,205 +4607,60 @@ class beam(logging):
         # Smallest sample-to-pixel distance, used by the origin policy.
         _R0_min = float(cp.sqrt(xg * xg + yg * yg + zg * zg).min())
 
-        # ---------------- 7b. Multi-GPU dispatch (optional) ----------------
-        # With multi_gpu=True, chunk_ids are partitioned across N_GPUs and
-        # the Stage-4 LS kernel pass runs on each GPU in a thread.  Stages
-        # 1-3 are complete here (chi_g maps built, multislice envelopes
-        # sampled into atom_M_amps_per_chunk); only the LS pass is
-        # parallelised.  master_plan II.6a "default replicated" mode: every
-        # GPU holds the full chi_g, multislice work is replicated (serial
-        # along z), the LS pass is split.
-        #
-        # The LS sum is additive over atom partitions.  Summing the partial
-        # detector arrays reproduces the single-GPU result up to FP32
-        # reduction order.
-        try:
-            n_gpus_avail = int(cp.cuda.runtime.getDeviceCount())
-        except Exception:
-            n_gpus_avail = 1
-        if multi_gpu and n_gpus is not None:
-            n_gpus_use = int(min(max(1, n_gpus), n_gpus_avail))
-        elif multi_gpu:
-            n_gpus_use = max(1, n_gpus_avail)
-        else:
-            n_gpus_use = 1
+        # ---------------- 7. Pass 2: stream chunks -> sample -> LS kernel --
+        # Per chunk: rebuild the FP32-robust atom table from disk, gather the
+        # stored slice fields at the atom depths, launch the LS kernel, free.
+        # Host and GPU memory are bounded by one chunk plus the envelope
+        # store, so the atom count only sets the runtime, as in the kinematic
+        # kernel.
+        store_atom_amps = bool(diag is not None and diag.get("store_atom_amps", False))
+        if store_atom_amps:
+            diag["atom_M_amps_per_chunk"] = {}
+            diag["per_chunk_tables"] = {"_meta": {"N_total_all": 0, "chunk_ids": []}}
+        progress = {"chunks": 0, "atoms": 0}
+        progress_lock = threading.Lock()
 
-        if n_gpus_use > 1 and len(chunk_ids) > 1:
-            # Partition chunk_ids round-robin across GPUs
-            shards = [[] for _ in range(n_gpus_use)]
-            for i, cid in enumerate(chunk_ids):
-                shards[i % n_gpus_use].append(cid)
+        def _chunk_amplitudes(cid):
+            tbls = self._build_atom_table_for_multislice(
+                sample, stage, edges_A, n_final, only_chunks=[cid])
+            if tbls is None:
+                return None
+            tbl = tbls[cid]
+            amps_g = self._sample_envelopes_from_store(
+                env_store, tbl, n_final, NyB, NzB, M,
+                periodic=periodic, reverse=False)
+            if env_store_R is not None:
+                amps_g *= self._sample_envelopes_from_store(
+                    env_store_R, tbl, n_final, NyB, NzB, M,
+                    periodic=periodic, reverse=True)
+            if store_atom_amps:
+                with progress_lock:
+                    diag["atom_M_amps_per_chunk"][cid] = cp.asnumpy(amps_g)
+                    diag["per_chunk_tables"][cid] = tbl
+                    diag["per_chunk_tables"]["_meta"]["chunk_ids"].append(cid)
+                    diag["per_chunk_tables"]["_meta"]["N_total_all"] += int(tbl["N_total"])
+            return tbl, amps_g
 
-            partial_results = [None] * n_gpus_use
-
-            def _ls_worker(dev_id, my_chunks, result_index):
-                if not my_chunks:
-                    partial_results[result_index] = np.zeros((Nz, Ny),
-                                                              dtype=np.complex64)
-                    return
-                cp.cuda.Device(dev_id).use()
-
-                # Per-device copies of the static detector and beam-set
-                # state.  Each device builds its own kernel handle (cached
-                # per-device by build_interaction_kernel via CuPy's per-
-                # device kernel cache).
-                _interaction_kernel = self.build_interaction_kernel(
-                    series_terms=self._series_terms,
-                    force_mode=("series" if self._global_use_series else "exact"),
-                    m_beams=M,
-                )
-                _g_vecs_d = cp.asarray(g_vecs_host.ravel())
-                _xg = cp.asarray((mp[0, :].astype(np.float32) / 1e10))
-                _yg = cp.asarray((mp[1, :].astype(np.float32) / 1e10))
-                _zg = cp.asarray((mp[2, :].astype(np.float32) / 1e10))
-                _dfield_gpu = cp.zeros((Ny * Nz,), dtype=cp.complex64)
-
-                for cid in my_chunks:
-                    tbl = per_chunk_tables[cid]
-                    N_chunk = int(tbl["N_total"])
-                    if N_chunk == 0:
-                        continue
-                    # Per-chunk local origins (see the single-GPU path).
-                    pos_chunk = tbl["all_pos"]
-                    _pos_m = cp.asarray((pos_chunk / 1e10).astype(np.float32))
-                    _use_org, _eps_geom = self._origin_policy(_pos_m, _R0_min)
-                    _order_g = (self._morton_order_gpu(_pos_m)
-                                if _use_org else None)
-                    if _order_g is not None:
-                        _pos_m = _pos_m[_order_g]
-                    _order_np = None if _order_g is None else cp.asnumpy(_order_g)
-                    if _use_org:
-                        _off_g, _org_d = self._chunk_origins_gpu(
-                            _pos_m, _kernel_chunk)
-                    else:
-                        _off_g = _pos_m
-                        _org_d = cp.zeros((3,), dtype=cp.float32)
-                    _px = cp.ascontiguousarray(_off_g[:, 0])
-                    _py = cp.ascontiguousarray(_off_g[:, 1])
-                    _pz = cp.ascontiguousarray(_off_g[:, 2])
-                    del _off_g, _pos_m
-                    if _order_g is not None:
-                        del _order_g
-                    _apply_origin_flag = np.int32(1 if _use_org else 0)
-
-                    spc_chunk = tbl["all_spc"]
-                    if _order_np is not None:
-                        spc_chunk = spc_chunk[_order_np]
-                    _f0p_host = np.zeros((N_chunk, 11), dtype=np.float32)
-                    _f0z_host = np.zeros(N_chunk, dtype=np.float32)
-                    _anom_host = np.zeros(N_chunk, dtype=np.complex64)
-                    for el in np.unique(spc_chunk):
-                        el_s = str(el)
-                        mask_np = (spc_chunk == el_s)
-                        f0p = db_f0.get(el_s)
-                        if f0p is not None:
-                            _f0p_host[mask_np] = f0p
-                            _f0z_host[mask_np] = f0_zero_lookup.get(el_s, 0.0)
-                        if el_s in anom_lookup:
-                            _anom_host[mask_np] = anom_lookup[el_s]
-                    _f0p_d = cp.asarray(_f0p_host)
-                    _f0z_d = cp.asarray(_f0z_host)
-                    _anom_d = cp.asarray(_anom_host)
-
-                    _kx = cp.full((N_chunk,), k_in_x, dtype=cp.float32)
-                    _ky = cp.full((N_chunk,), k_in_y, dtype=cp.float32)
-                    _kz = cp.full((N_chunk,), k_in_z, dtype=cp.float32)
-
-                    amps_chunk = atom_M_amps_per_chunk[cid]
-
-                    for c_start in range(0, N_chunk, SCATTER_CHUNK):
-                        c_end = min(c_start + SCATTER_CHUNK, N_chunk)
-                        nA_sub = c_end - c_start
-                        if _order_np is None:
-                            _rows = amps_chunk[c_start:c_end, :]
-                        else:
-                            _rows = amps_chunk[_order_np[c_start:c_end], :]
-                        amp_M_slice = cp.asarray(_rows.reshape(-1))
-                        del _rows
-                        _interaction_kernel(
-                            grid2d, block2d,
-                            (
-                                np.int32(nA_sub),
-                                _kx[c_start:c_end],
-                                _ky[c_start:c_end],
-                                _kz[c_start:c_end],
-                                _px[c_start:c_end],
-                                _py[c_start:c_end],
-                                _pz[c_start:c_end],
-                                amp_M_slice,
-                                _anom_d[c_start:c_end],
-                                _f0p_d[c_start:c_end],
-                                _f0z_d[c_start:c_end],
-                                _xg, _yg, _zg,
-                                _dfield_gpu,
-                                np.int32(Ny), np.int32(Nz),
-                                remove_forward_flag,
-                                apply_polarization_flag,
-                                apply_decay_flag,
-                                pol_rate,
-                                apply_analyser_flag, analyser_kind_flag,
-                                centre_x_f, centre_y_f, centre_z_f,
-                                accept_angle_f, darwin_hw_f,
-                                _g_vecs_d,
-                                _apply_origin_flag,
-                                _org_d[(c_start // _kernel_chunk) * 3:],
-                            )
-                        )
-                        cp.cuda.stream.get_current_stream().synchronize()
-                        del amp_M_slice
-                    del _f0p_d, _f0z_d, _anom_d, _px, _py, _pz, _kx, _ky, _kz
-                    del _org_d
-                    cp.get_default_memory_pool().free_all_blocks()
-
-                partial_results[result_index] = (
-                    _dfield_gpu.reshape((Nz, Ny)).get()
-                )
-                del _dfield_gpu, _xg, _yg, _zg, _g_vecs_d
-                cp.get_default_memory_pool().free_all_blocks()
-
-            threads = []
-            for gid in range(n_gpus_use):
-                t = threading.Thread(target=_ls_worker,
-                                     args=(gid, shards[gid], gid))
-                t.start()
-                threads.append(t)
-            for t in threads:
-                t.join()
-
-            # Sum partial detector arrays from each GPU
-            final_result = np.zeros((Nz, Ny), dtype=np.complex64)
-            for pr in partial_results:
-                if pr is not None:
-                    final_result += pr
-
-            # Cleanup placeholder buffers from the single-GPU prep above
-            del dfield_gpu, xg, yg, zg, g_vecs_d
-            cp.get_default_memory_pool().free_all_blocks()
-
-            if offset is not None:
-                final_result -= offset
-            return final_result
-
-        # ---------------- 7c. Single-GPU Stage-4 LS pass (default) ---------
-        for cid in chunk_ids:
-            tbl = per_chunk_tables[cid]
+        def _ls_chunk(cid, kern, xg_, yg_, zg_, dfield_, g_vecs_):
+            got = _chunk_amplitudes(cid)
+            if got is None:
+                return
+            tbl, amps_g = got
             N_chunk = int(tbl["N_total"])
             if N_chunk == 0:
-                continue
+                return
             # ---- per-chunk local origins ------------------------------
             # Positions are Morton-sorted so that each CHUNK_SIZE block is
             # spatially compact, then passed to the kernel as offsets from
             # that block's own origin.  The FP32 phase floor then scales as
             # k * |offset| * eps rather than k * |r_atom| * eps.
-            pos_chunk = tbl["all_pos"]
-            pos_m_g = cp.asarray((pos_chunk / 1e10).astype(np.float32))
+            pos_m_g = cp.asarray((tbl["all_pos"] / 1e10).astype(np.float32))
             use_origins, eps_geom = self._origin_policy(pos_m_g, _R0_min)
-
             order_g = self._morton_order_gpu(pos_m_g) if use_origins else None
             if order_g is not None:
                 pos_m_g = pos_m_g[order_g]
+                amps_g = amps_g[order_g]
             order_np = None if order_g is None else cp.asnumpy(order_g)
-
             if use_origins:
                 off_g, org_d = self._chunk_origins_gpu(pos_m_g, _kernel_chunk)
             else:
@@ -4872,22 +4674,21 @@ class beam(logging):
             apply_origin_flag = np.int32(1 if use_origins else 0)
             self._log(
                 "verbose",
-                f"[beam] LS chunk {cid}: local origins "
+                f"[beam] LS chunk {cid}: {N_chunk} atoms, local origins "
                 f"{'on' if use_origins else 'off'} "
                 f"(eps_geom={eps_geom:.3e}, CHUNK={_kernel_chunk}, "
                 f"sorted={'no' if order_np is None else 'yes'})"
             )
 
-            # Build per-chunk per-atom form factors from the species labels,
-            # in the same (possibly permuted) atom order.
+            # Per-atom form factors from the species labels, in the same
+            # (possibly permuted) atom order.
             spc_chunk = tbl["all_spc"]
             if order_np is not None:
                 spc_chunk = spc_chunk[order_np]
             f0_params_host = np.zeros((N_chunk, 11), dtype=np.float32)
             f0_zero_host = np.zeros(N_chunk, dtype=np.float32)
             anom_host = np.zeros(N_chunk, dtype=np.complex64)
-            unique_elements = np.unique(spc_chunk)
-            for el in unique_elements:
+            for el in np.unique(spc_chunk):
                 el_s = str(el)
                 mask_np = (spc_chunk == el_s)
                 f0p = db_f0.get(el_s)
@@ -4896,32 +4697,21 @@ class beam(logging):
                     f0_zero_host[mask_np] = f0_zero_lookup.get(el_s, 0.0)
                 if el_s in anom_lookup:
                     anom_host[mask_np] = anom_lookup[el_s]
-
-            # Per-chunk GPU arrays.  Allocated once per chunk; freed at
-            # the end of the chunk loop.
             f0_params_chunk = cp.asarray(f0_params_host)
             f0_zero_chunk = cp.asarray(f0_zero_host)
             anom_chunk = cp.asarray(anom_host)
-            del f0_params_host, f0_zero_host, anom_host
+            del f0_params_host, f0_zero_host, anom_host, tbl
 
             kx_chunk = cp.full((N_chunk,), k_in_x, dtype=cp.float32)
             ky_chunk = cp.full((N_chunk,), k_in_y, dtype=cp.float32)
             kz_chunk = cp.full((N_chunk,), k_in_z, dtype=cp.float32)
 
-            atom_M_amps_chunk = atom_M_amps_per_chunk[cid]
-
-            # Stream within this chunk in scatter-sub-chunks so the
-            # GPU-side amp slice stays small even for jumbo chunks.
+            # Scatter sub-chunks keep the launch size bounded for jumbo chunks.
             for c_start in range(0, N_chunk, SCATTER_CHUNK):
                 c_end = min(c_start + SCATTER_CHUNK, N_chunk)
                 nA_sub = c_end - c_start
-                if order_np is None:
-                    _amp_rows = atom_M_amps_chunk[c_start:c_end, :]
-                else:
-                    _amp_rows = atom_M_amps_chunk[order_np[c_start:c_end], :]
-                amp_M_slice = cp.asarray(_amp_rows.reshape(-1))
-                del _amp_rows
-                interaction_kernel(
+                amp_M_slice = cp.ascontiguousarray(amps_g[c_start:c_end]).reshape(-1)
+                kern(
                     grid2d, block2d,
                     (
                         np.int32(nA_sub),
@@ -4935,8 +4725,8 @@ class beam(logging):
                         anom_chunk[c_start:c_end],
                         f0_params_chunk[c_start:c_end],
                         f0_zero_chunk[c_start:c_end],
-                        xg, yg, zg,
-                        dfield_gpu,
+                        xg_, yg_, zg_,
+                        dfield_,
                         np.int32(Ny), np.int32(Nz),
                         remove_forward_flag,
                         apply_polarization_flag,
@@ -4945,7 +4735,7 @@ class beam(logging):
                         apply_analyser_flag, analyser_kind_flag,
                         centre_x_f, centre_y_f, centre_z_f,
                         accept_angle_f, darwin_hw_f,
-                        g_vecs_d,
+                        g_vecs_,
                         apply_origin_flag,
                         org_d[(c_start // _kernel_chunk) * 3:],
                     )
@@ -4953,20 +4743,104 @@ class beam(logging):
                 cp.cuda.stream.get_current_stream().synchronize()
                 del amp_M_slice
 
-            # Free this chunk's GPU arrays.  Pool teardown belongs here, not
-            # in the sub-chunk loop: per-launch teardown forces a full
-            # free/realloc cycle between kernel invocations.
-            del f0_params_chunk, f0_zero_chunk, anom_chunk, org_d
+            del f0_params_chunk, f0_zero_chunk, anom_chunk, org_d, amps_g
             del px_chunk, py_chunk, pz_chunk
             del kx_chunk, ky_chunk, kz_chunk
             cp.get_default_memory_pool().free_all_blocks()
+            with progress_lock:
+                progress["chunks"] += 1
+                progress["atoms"] += N_chunk
+
+        def _release_stores():
+            nonlocal env_store, env_store_R
+            env_store = None
+            env_store_R = None
+            for pth in (env_path, env_path_R):
+                if pth is not None:
+                    try:
+                        os.remove(pth)
+                    except OSError:
+                        pass
+
+        # ---------------- 7b. Multi-GPU dispatch (optional) ----------------
+        # chunk_ids are partitioned round-robin across the GPUs and pass 2
+        # runs on each in a thread (the envelope store is host-resident, so
+        # every device gathers from it).  The LS sum is additive over atom
+        # partitions; summing the partial detector arrays reproduces the
+        # single-GPU result up to FP32 reduction order.
+        try:
+            n_gpus_avail = int(cp.cuda.runtime.getDeviceCount())
+        except Exception:
+            n_gpus_avail = 1
+        if multi_gpu and n_gpus is not None:
+            n_gpus_use = int(min(max(1, n_gpus), n_gpus_avail))
+        elif multi_gpu:
+            n_gpus_use = max(1, n_gpus_avail)
+        else:
+            n_gpus_use = 1
+
+        if n_gpus_use > 1 and len(chunk_ids) > 1:
+            shards = [[] for _ in range(n_gpus_use)]
+            for i, cid in enumerate(chunk_ids):
+                shards[i % n_gpus_use].append(cid)
+            partial_results = [None] * n_gpus_use
+
+            def _ls_worker(dev_id, my_chunks, result_index):
+                if not my_chunks:
+                    partial_results[result_index] = np.zeros((Nz, Ny), dtype=np.complex64)
+                    return
+                cp.cuda.Device(dev_id).use()
+                _kern = self.build_interaction_kernel(
+                    series_terms=self._series_terms,
+                    force_mode=("series" if self._global_use_series else "exact"),
+                    m_beams=M,
+                )
+                _g_vecs_d = cp.asarray(g_vecs_host.ravel())
+                _xg = cp.asarray((mp[0, :].astype(np.float32) / 1e10))
+                _yg = cp.asarray((mp[1, :].astype(np.float32) / 1e10))
+                _zg = cp.asarray((mp[2, :].astype(np.float32) / 1e10))
+                _dfield_gpu = cp.zeros((Ny * Nz,), dtype=cp.complex64)
+                for cid in my_chunks:
+                    _ls_chunk(cid, _kern, _xg, _yg, _zg, _dfield_gpu, _g_vecs_d)
+                partial_results[result_index] = _dfield_gpu.reshape((Nz, Ny)).get()
+                del _dfield_gpu, _xg, _yg, _zg, _g_vecs_d
+                cp.get_default_memory_pool().free_all_blocks()
+
+            threads = []
+            for gid in range(n_gpus_use):
+                t = threading.Thread(target=_ls_worker, args=(gid, shards[gid], gid))
+                t.start()
+                threads.append(t)
+            for t in threads:
+                t.join()
+
+            final_result = np.zeros((Nz, Ny), dtype=np.complex64)
+            for pr in partial_results:
+                if pr is not None:
+                    final_result += pr
+            del dfield_gpu, xg, yg, zg, g_vecs_d
+            cp.get_default_memory_pool().free_all_blocks()
+            _release_stores()
+            self._log("normal",
+                      f"[beam] dynamical LS pass: {progress['chunks']} chunks, "
+                      f"{progress['atoms']} atoms on {n_gpus_use} GPUs")
+            if offset is not None:
+                final_result -= offset
+            return final_result
+
+        # ---------------- 7c. Single-GPU pass 2 (default) -------------------
+        for cid in chunk_ids:
+            _ls_chunk(cid, interaction_kernel, xg, yg, zg, dfield_gpu, g_vecs_d)
+        self._log("normal",
+                  f"[beam] dynamical LS pass: {progress['chunks']} chunks, "
+                  f"{progress['atoms']} atoms")
 
         final_result = dfield_gpu.reshape((Nz, Ny)).get()
 
-        # Cleanup
         del dfield_gpu, xg, yg, zg
         del g_vecs_d
         cp.get_default_memory_pool().free_all_blocks()
+        _release_stores()
 
         if offset is not None:
             final_result -= offset
