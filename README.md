@@ -1128,7 +1128,7 @@ Install CuPy with the correct CUDA version, or run in CPU-only mode (automatic f
 
 If MOSAIC contributes to a publication, please cite the software release and the paper:
 
-> D. Luccioni and L. Dresselhaus-Marais, *MOSAIC: End-to-end atomistic forward simulation of coherent X-ray experiments with GPU-accelerated wave optics*, J. Appl. Cryst. (submitted, 2026).
+> D. Luccioni and L. Dresselhaus-Marais, *MOSAIC: Atomistic forward simulation of coherent X-ray experiments with GPU-accelerated wave optics*, J. Appl. Cryst. (submitted, 2026).
 
 A machine-readable citation is provided in [CITATION.cff](CITATION.cff); GitHub's "Cite this repository" button reads it. The archived release (version 1.0.0) will carry a Zenodo DOI.
 
