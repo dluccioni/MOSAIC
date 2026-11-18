@@ -250,6 +250,7 @@ class sample(logging):
         # positions load followed by a species load generates once
         self._streaming_cache = None
         self._streaming_cache_lock = threading.Lock()
+        self._streaming_counts = {}      # chunk_number -> atoms, recorded as streamed chunks are generated
 
         # Alloy mode configuration (disabled by default)
         # When enabled, atom species are randomly assigned from a user-provided list
@@ -720,8 +721,10 @@ class sample(logging):
             chunk_number (int): 1-based chunk index.
 
         Returns:
-            int: Atoms in the chunk (loads the chunk when the header cannot be
-            read, for example in streaming mode).
+            int: Atoms in the chunk. Streaming mode takes it from the chunk's
+            generation or from the chunk mapping (a chunk not yet generated
+            under the no-count mapping is generated); a file whose header
+            cannot be read is loaded.
         """
         if not getattr(self, "_streaming_mode", False):
             base, ext = os.path.splitext(self._default_filenames[0])
@@ -730,6 +733,14 @@ class sample(logging):
                 return int(np.load(path, mmap_mode="r").shape[0])
             except Exception:
                 pass
+        known = getattr(self, "_streaming_counts", {}).get(int(chunk_number))
+        if known is not None:
+            return int(known)
+        counts = getattr(self, "_streaming_geom_atom_counts", None)
+        ranges = getattr(self, "_streaming_file_chunk_ranges", None)
+        if counts is not None and ranges is not None and 1 <= int(chunk_number) <= len(ranges):
+            g0, g1, o0, o1 = ranges[int(chunk_number) - 1]
+            return int(counts[g0:g1 + 1].sum() - o0 - (counts[g1] - o1))
         return int(np.asarray(self.load_chunk_positions(chunk_number, use_gpu=False, raw=True)).shape[0])
 
     def load_chunk_positions(self, chunk_number, use_gpu=True, raw=False):
@@ -838,7 +849,7 @@ class sample(logging):
             RuntimeError: In streaming mode, if material reference is not set.
         """
         if getattr(self, "_streaming_mode", False):
-            arr = self._generate_chunk_on_demand(chunk_number, use_gpu, return_positions=False)
+            arr = self._generate_chunk_on_demand(chunk_number, False, return_positions=False)
         else:
             base, ext = os.path.splitext(self._default_filenames[1])
             spath = os.path.join(self.directory, f"{base}_{chunk_number}{ext}")
@@ -987,7 +998,7 @@ class sample(logging):
 
         return int(self._shape_mask(atomic_positions_S, xp).sum())
 
-    def _compute_streaming_chunk_mapping(self, material, flush_size):
+    def _compute_streaming_chunk_mapping(self, material, flush_size, exact=True):
         """
         Pre-compute mapping from file chunks to geometric chunks.
 
@@ -997,11 +1008,30 @@ class sample(logging):
         Args:
             material: Crystal material object.
             flush_size (int): Number of atoms per file chunk.
+            exact (bool, optional): Count the atoms of every geometric chunk
+                first, so streamed chunks hold exactly flush_size atoms like
+                written ones. False (single crystals) skips that pass over
+                the sample: a streamed chunk is then a run of whole geometric
+                chunks holding at most flush_size sites. Defaults to True.
         """
         poly = (self._sample_type == "poly")
         num_geom = self._grain_regions.shape[0] if poly else self._chunk_positions.shape[0]
         flush_size = int(flush_size)
         self._streaming_cache = None
+        self._streaming_counts = {}
+        self._streaming_flush_size = flush_size
+
+        if not exact and not poly:
+            sites = (int(np.prod(np.asarray(self._chunk_dimensions, dtype=np.int64)))
+                     * int(np.asarray(material.lattice_atom_cartesian).shape[0]))
+            per = max(1, flush_size // max(1, sites))
+            self._streaming_geom_atom_counts = None
+            self._streaming_file_chunk_ranges = [(g0, min(g0 + per, num_geom) - 1, 0, None)
+                                                 for g0 in range(0, num_geom, per)]
+            self._chunk_total = len(self._streaming_file_chunk_ranges)
+            self._log("normal", f"[sample] Streaming mode: {num_geom} geometric chunks in runs of {per} "
+                                f"-> {self._chunk_total} chunks (no count pass)")
+            return
 
         # Count atoms in each geometric chunk on the backend that will serve them
         use_gpu = getattr(self, '_streaming_use_gpu', True)
@@ -1191,13 +1221,20 @@ class sample(logging):
         # The last generated file chunk is kept, so a positions load followed
         # by a species load (or a repeated load) does not regenerate it. The
         # lock also makes two threads asking for the same chunk generate once.
+        # Positions generated on the device are handed over once, without a
+        # copy: the caller owns them from then on; the species stay cached.
         with self._streaming_cache_lock:
             cached = self._streaming_cache
-            if cached is not None and cached[0] == chunk_number:
+            if (cached is not None and cached[0] == chunk_number
+                    and (cached[1] is not None or not return_positions)):
                 positions, species = cached[1], cached[2]
             else:
                 positions, species = self._generate_file_chunk(file_chunk_idx)
                 self._streaming_cache = (chunk_number, positions, species)
+                self._streaming_counts[int(chunk_number)] = int(positions.shape[0])
+            on_device = (cp is not None) and isinstance(positions, cp.ndarray)
+            if return_positions and on_device:
+                self._streaming_cache = (chunk_number, None, species)
 
         if not return_positions:
             result = species
@@ -1220,13 +1257,17 @@ class sample(logging):
                 seed=self.temp_params[3],
                 chunk_number=chunk_number
             )
+        elif on_device:
+            result = positions
         else:
             # Hand out a copy so a caller writing in place cannot alter the cache
             result = positions.copy()
 
-        # Convert to GPU if requested
+        # The backend the caller asked for
         if use_gpu and (cp is not None):
             return cp.asarray(result)
+        if (cp is not None) and isinstance(result, cp.ndarray):
+            return result.get()
         return result
 
     def _generate_file_chunk(self, file_chunk_idx):
@@ -1243,6 +1284,8 @@ class sample(logging):
 
         # In streaming mode, use the GPU setting from sample generation, not from caller
         effective_use_gpu = getattr(self, '_streaming_use_gpu', True)
+        if effective_use_gpu and (cp is not None) and self._sample_type != "poly":
+            return self._generate_file_chunk_device(start_geom, end_geom, start_offset, end_offset)
 
         all_pos = []
         all_spc = []
@@ -1270,6 +1313,77 @@ class sample(logging):
         if all_pos:
             return np.concatenate(all_pos, axis=0), np.concatenate(all_spc, axis=0)
         return np.zeros((0, 3), dtype=np.float32), np.array([], dtype=object)
+
+    def _generate_file_chunk_device(self, start_geom, end_geom, start_offset, end_offset):
+        """
+        Generate one streaming file chunk of a single crystal on the device.
+
+        Positions stay on the GPU (float32, (N, 3)); species are host codes
+        into `_species_labels`, built without a per-atom label array: an
+        ordered basis tiles its codes on the device, an alloy draws from the
+        per-chunk generator of the file path (same species as a written
+        sample). Runs on the current stream and is complete on return.
+
+        Args:
+            start_geom, end_geom (int): Geometric chunks of this file chunk.
+            start_offset, end_offset (int): Atom offsets within the first and
+                last geometric chunk.
+
+        Returns:
+            tuple: (positions_cp, codes_np)
+        """
+        material = self._streaming_material
+        stream = cp.cuda.get_current_stream()
+        cell_codes, _ = self._encode_species(np.asarray(material.species).astype(str))
+        alloy = self._alloy_species is not None
+        alloy_codes = None
+        if alloy:
+            alloy_codes, _ = self._encode_species(np.asarray(self._alloy_species).astype(str))
+        uniform = (not alloy) and bool(np.all(cell_codes == cell_codes[0]))
+        cell_codes_cp = None if (uniform or alloy) else cp.asarray(cell_codes)
+        lattice_cp = cp.asarray(material.lattice_atom_cartesian, dtype=cp.float32)
+        offset_cp = cp.asarray(self.offset, dtype=cp.float32)
+        dim_half_cp = cp.asarray(self.dimensions * 0.5, dtype=cp.float32)
+
+        all_pos = []
+        all_spc = []
+        for geom_idx in range(start_geom, end_geom + 1):
+            pos, mask, n_sites = self.get_atomic_data(
+                material, self._chunk_positions[geom_idx], self._chunk_dimensions,
+                use_gpu=True, stream=stream, return_on_gpu=True,
+                lattice_atom_cartesian_cp=lattice_cp, offset_gpu=offset_cp,
+                dim_half_gpu=dim_half_cp)
+            n = int(pos.shape[0])
+            if n == 0:
+                continue
+            if alloy:
+                rng = self._alloy_chunk_rng(geom_idx)
+                spc = alloy_codes[rng.choice(len(self._alloy_species), size=n,
+                                             p=self._alloy_concentrations)]
+            elif uniform:
+                spc = np.full(n, cell_codes[0], dtype=cell_codes.dtype)
+            else:
+                spc = cp.tile(cell_codes_cp, int(n_sites))[mask].get()
+            del mask
+
+            # Boundary geometric chunks are shared with the neighbouring file chunk
+            lo = start_offset if geom_idx == start_geom else 0
+            hi = end_offset if (geom_idx == end_geom and end_offset is not None) else n
+            if lo > 0 or hi < n:
+                pos = pos[lo:hi]
+                spc = spc[lo:hi]
+            if pos.shape[0] > 0:
+                all_pos.append(pos)
+                all_spc.append(spc)
+
+        if all_pos:
+            positions = all_pos[0] if len(all_pos) == 1 else cp.concatenate(all_pos, axis=0)
+            species = np.concatenate(all_spc, axis=0)
+        else:
+            positions = cp.zeros((0, 3), dtype=cp.float32)
+            species = np.zeros((0,), dtype=cell_codes.dtype)
+        stream.synchronize()
+        return cp.ascontiguousarray(positions), species
 
     # -------------------------------------
 
@@ -3413,7 +3527,8 @@ class sample(logging):
         n_gpus=None,
         alloy_species=None,
         alloy_concentrations=None,
-        alloy_seed=None
+        alloy_seed=None,
+        streaming_exact=True
     ):
         """
         Generate and persist the sample to disk in fixed-size chunks.
@@ -3474,7 +3589,9 @@ class sample(logging):
         if self._streaming_mode:
             self._streaming_use_gpu = use_gpu  # Remember GPU preference for streaming
             self._streaming_material = material
-            self._compute_streaming_chunk_mapping(material, flush_size)
+            # streaming_exact=False: no count pass; chunks are runs of whole
+            # geometric chunks (see _compute_streaming_chunk_mapping)
+            self._compute_streaming_chunk_mapping(material, flush_size, exact=bool(streaming_exact))
             # Streaming draws alloy species per chunk from the root seed
             self._teardown_alloy()
             return
@@ -5961,6 +6078,7 @@ class sample(logging):
         Return True if streaming mode is enabled.
 
         In streaming mode, chunks are generated on-demand during simulation
-        rather than being loaded from disk files.
+        rather than being loaded from disk files; generated on the GPU, they
+        are handed over in device memory with their species as codes.
         """
         return getattr(self, "_streaming_mode", False)
