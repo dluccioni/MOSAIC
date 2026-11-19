@@ -1086,7 +1086,8 @@ class defects(logging):
             fault_offset: Offset vector for the fault position in the sample.
             fault_normal: Normal vector to the stacking fault plane.
             interfault_spacing: Spacing between consecutive fault planes.
-            burgers_vector: Burgers vector defining the fault displacement.
+            burgers_vector: Burgers vector [uvw] in units of the conventional lattice
+                vectors, e.g. (1/6)[1,1,-2] for an a/6<112> partial.
             fault_orientation: Orientation pattern for the faults (list of +1/-1).
             fault_gap: Gap size at each fault plane.
         """
@@ -3670,7 +3671,7 @@ class defects(logging):
             fault_offset: Offset vector for fault positioning.
             fault_normal: Normalized normal vector to fault planes.
             interfault_spacing: Spacing between consecutive fault planes.
-            burgers_vector: Burgers vector defining the fault displacement.
+            burgers_vector: Burgers vector [uvw] in lattice units (b = u a + v b + w c).
             fault_orientation: Array of orientations (+1/-1) for each fault.
             fault_gap: Gap size at each fault plane.
         """
@@ -3700,7 +3701,9 @@ class defects(logging):
                 fault_offset: 3D offset vector for positioning faults in the sample.
                 fault_normal: 3D normal vector to the stacking fault planes.
                 interfault_spacing: Distance between consecutive fault planes.
-                burgers_vector: 3D Burgers vector defining the fault displacement.
+                burgers_vector: Burgers vector [uvw] in units of the conventional
+                    lattice vectors, b = u a + v b + w c, e.g. (1/6)[1,1,-2] for an
+                    a/6<112> partial.
                 fault_orientation: List/array of orientations (+1 or -1) for each
                     fault plane. Values are cycled if fewer than fault_number.
                 fault_gap: Gap size to add at each fault plane crossing.
@@ -3739,16 +3742,15 @@ class defects(logging):
                     later processing. Defaults to True.
             """
             # The conventional lattice matrix holds a, b, c as its rows. The
-            # Burgers vector [uvw] is a direct-lattice direction, so its
-            # Cartesian form is the transpose of the normalised rows acting on
-            # the indices. The fault normal (hkl) is a reciprocal-lattice
-            # direction, n = h a* + k b* + l c* = inv(L) @ (h, k, l), which
-            # only coincides with [hkl] for orthogonal cells.
+            # Burgers vector [uvw] is in lattice units, b = u a + v b + w c
+            # = L.T @ (u, v, w), e.g. (1/6)[1,1,-2] for an a/6<112> partial.
+            # The fault normal (hkl) is a reciprocal-lattice direction,
+            # n = h a* + k b* + l c* = inv(L) @ (h, k, l), which only
+            # coincides with [hkl] for orthogonal cells.
             L = np.asarray(crystal.lattice_matrix_conventional, dtype=np.float64)
-            Lens = np.asarray(crystal.lattice_lengths_conventional, dtype=np.float64)
             n = np.linalg.inv(L) @ np.asarray(self.fault_normal, dtype=np.float64)
             self.rotated_fault_normal = n / np.linalg.norm(n)
-            self.rotated_burgers_vector = (L/Lens[:,None]).T@self.burgers_vector
+            self.rotated_burgers_vector = L.T @ np.asarray(self.burgers_vector, dtype=np.float64)
             sample_center = sample.offset
             sample_center_proj = np.dot(sample_center,self.rotated_fault_normal)
             fault_offest_proj = np.dot(self.fault_offset,self.rotated_fault_normal)
