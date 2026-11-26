@@ -2128,6 +2128,155 @@ class sample(logging):
         if not hasattr(self, '_position_unit_in_m'):
             self._position_unit_in_m = 1.0e-10
 
+    def set_temperature_phonon(
+        self,
+        T_K,
+        mass_amu,
+        theta_D_K,
+        n_modes=4096,
+        q_min=None,
+        number_density=None,
+        max_displacement=None,
+        seed=40
+    ):
+        """
+        Configure correlated thermal displacements (isotropic Debye phonons).
+
+        Each snapshot is a sum of plane-wave modes
+            u(r) = sum_m a e_m cos(q_m . r + phi_m),
+        |q_m| uniform in [q_min, q_D], directions, polarizations e_m and
+        phases phi_m uniform, all drawn from ``seed`` only, so the field is
+        continuous across chunks and pass 1 and pass 2 see the same atoms.
+        Uniform |q| with equal amplitudes is the Debye spectrum: q^2 modes
+        per shell times <|u_q|^2> ~ 1/omega^2 ~ 1/q^2.  The amplitude a sets
+        <u_x^2> to the Debye value (zero-point motion included).  The thermal
+        diffuse scattering is then ~ 1/q^2 around every Bragg peak, unlike the
+        uncorrelated Einstein/Debye modes of ``apply_temperature``.
+
+        Args:
+            T_K (float): Temperature (K).
+            mass_amu (float): Atomic mass (amu).
+            theta_D_K (float): Debye temperature (K).
+            n_modes (int): Modes per snapshot.
+            q_min (float | None): Smallest |q| in 1/position unit; default
+                2 pi / longest box edge.
+            number_density (float | None): Atoms per position unit^3, for
+                q_D = (6 pi^2 n)^(1/3); default from the stored chunks.
+            max_displacement (float | None): Optional per-axis clip.
+            seed (int): Snapshot seed (``temp_params[3]``).
+        """
+        self.enable_temp = True
+        self.temp_params = ['phonon', float(T_K), max_displacement, seed]
+        self._phonon_cfg = {"mass_amu": float(mass_amu), "theta_D_K": float(theta_D_K),
+                            "n_modes": int(n_modes), "q_min": q_min,
+                            "number_density": number_density}
+        self._phonon_modes_cache = {}
+        if not hasattr(self, '_position_unit_in_m'):
+            self._position_unit_in_m = 1.0e-10
+
+    @staticmethod
+    def debye_msd_m2(T_K, mass_amu, theta_D_K):
+        """<u_x^2> per Cartesian component (m^2), Debye model with zero-point motion."""
+        hbar, k_B, amu = 1.054571817e-34, 1.380649e-23, 1.66053906660e-27
+        m = mass_amu * amu
+        if T_K <= 0.0:
+            return 3.0 * hbar ** 2 / (4.0 * m * k_B * theta_D_K)
+        x = theta_D_K / T_K
+        from scipy.integrate import quad
+        phi = quad(lambda t: t / np.expm1(t) if t > 1e-12 else 1.0, 0.0, x, limit=200)[0] / x
+        return 3.0 * hbar ** 2 * T_K / (m * k_B * theta_D_K ** 2) * (phi + 0.25 * x)
+
+    def thermal_msd(self):
+        """<u_x^2> per component in position units^2 of the configured thermal model (0 when off)."""
+        if not getattr(self, 'enable_temp', False):
+            return 0.0
+        mode = str(self.temp_params[0]).lower()
+        unit = getattr(self, '_position_unit_in_m', 1e-10)
+        if mode in ('gaussian', 'normal'):
+            return float(self.temp_params[1]) ** 2
+        if mode == 'phonon':
+            c = self._phonon_cfg
+            return self.debye_msd_m2(float(self.temp_params[1]), c["mass_amu"], c["theta_D_K"]) / unit ** 2
+        if mode in ('einstein', 'temperature', 'kelvin'):
+            hbar, k_B, amu = 1.054571817e-34, 1.380649e-23, 1.66053906660e-27
+            m = getattr(self, '_temp_mass_amu', 28.0) * amu
+            om = k_B * getattr(self, '_temp_theta_E_K', 300.0) / hbar
+            T = float(self.temp_params[1])
+            coth = 1.0 if T <= 0 else 1.0 / np.tanh(hbar * om / (2 * k_B * T))
+            return hbar / (2 * m * om) * coth / unit ** 2
+        raise ValueError(f"thermal_msd: unsupported model {mode}")
+
+    def _phonon_modes(self, seed):
+        """(q (Nm, 3), a e (Nm, 3), phi (Nm,)) float64 of one snapshot."""
+        key = int(seed) if seed is not None else None
+        cache = getattr(self, '_phonon_modes_cache', {})
+        if key is not None and key in cache:
+            return cache[key]
+        c = self._phonon_cfg
+        rng = np.random.default_rng([0 if key is None else key, 7919])
+        n = c["number_density"]
+        if n is None:
+            n_tot = sum(self.chunk_atom_count(i) for i in range(1, int(self.chunk_total or 0) + 1))
+            n = n_tot / float(np.prod(np.asarray(self.dimensions, dtype=np.float64)))
+        q_D = (6.0 * np.pi ** 2 * n) ** (1.0 / 3.0)
+        q_min = c["q_min"] if c["q_min"] is not None else 2.0 * np.pi / float(np.max(self.dimensions))
+        nm = c["n_modes"]
+        msd = self.thermal_msd()
+        qm = rng.uniform(q_min, q_D, nm)
+        d = rng.standard_normal((nm, 3))
+        d /= np.linalg.norm(d, axis=1, keepdims=True)
+        e = rng.standard_normal((nm, 3))
+        e /= np.linalg.norm(e, axis=1, keepdims=True)
+        a = np.sqrt(6.0 * msd / nm)
+        out = (d * qm[:, None], a * e, rng.uniform(0.0, 2.0 * np.pi, nm))
+        if key is not None:
+            cache[key] = out
+            self._phonon_modes_cache = cache
+        self._phonon_info = {"q_D": q_D, "q_min": q_min, "msd": msd, "n": n, "n_modes": nm}
+        return out
+
+    _PHONON_KERNEL = None
+
+    def _phonon_displacement(self, positions, seed):
+        """Mode sum at the given positions (same backend and dtype as ``positions``)."""
+        q, A, ph = self._phonon_modes(seed)
+        on_dev = (cp is not None) and isinstance(positions, cp.ndarray)
+        n = int(positions.shape[0])
+        if cp is not None:
+            if sample._PHONON_KERNEL is None:
+                sample._PHONON_KERNEL = cp.RawKernel(r'''
+                extern "C" __global__ void phonon_sum(
+                    const double* __restrict__ p, const int n,
+                    const double* __restrict__ q, const double* __restrict__ A,
+                    const double* __restrict__ ph, const int nm, double* __restrict__ u)
+                {
+                    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+                    if (i >= n) return;
+                    const double x = p[3*i], y = p[3*i+1], z = p[3*i+2];
+                    double sx = 0.0, sy = 0.0, sz = 0.0;
+                    for (int m = 0; m < nm; ++m) {
+                        double a = q[3*m] * x + q[3*m+1] * y + q[3*m+2] * z + ph[m];
+                        a -= 6.283185307179586 * floor(a * 0.15915494309189535);
+                        const double c = (double)cosf((float)a);
+                        sx += A[3*m] * c; sy += A[3*m+1] * c; sz += A[3*m+2] * c;
+                    }
+                    u[3*i] = sx; u[3*i+1] = sy; u[3*i+2] = sz;
+                }''', 'phonon_sum')
+            p = cp.ascontiguousarray(cp.asarray(positions), dtype=cp.float64)
+            u = cp.empty_like(p)
+            qd, Ad, phd = cp.asarray(q), cp.asarray(A), cp.asarray(ph)
+            blk = 256
+            sample._PHONON_KERNEL(((n + blk - 1) // blk,), (blk,),
+                                  (p, np.int32(n), qd, Ad, phd, np.int32(q.shape[0]), u))
+            u = u.astype(positions.dtype)
+            return u if on_dev else cp.asnumpy(u)
+        u = np.zeros((n, 3), dtype=np.float64)
+        p = np.asarray(positions, dtype=np.float64)
+        for s in range(0, n, 4096):
+            arg = p[s:s + 4096] @ q.T + ph[None, :]
+            u[s:s + 4096] = np.cos(arg) @ A
+        return u.astype(positions.dtype)
+
     def set_thermal_expansion(
         self,
         alpha=None,
@@ -2466,6 +2615,13 @@ class sample(logging):
             if (max_displacement is not None) and (max_displacement > 0.0):
                 xp.clip(displacements, -max_displacement, max_displacement, out=displacements)
 
+            return positions + displacements
+
+        # Mode 4: correlated Debye phonons (set_temperature_phonon)
+        if isinstance(distribution, str) and distribution.lower() == 'phonon':
+            displacements = self._phonon_displacement(positions, seed)
+            if (max_displacement is not None) and (max_displacement > 0.0):
+                xp.clip(displacements, -max_displacement, max_displacement, out=displacements)
             return positions + displacements
 
         # Anything else is unsupported
