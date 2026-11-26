@@ -10,6 +10,7 @@ import gc
 import math
 import time
 import threading
+import traceback
 import warnings
 import hashlib
 from Logging import logging
@@ -595,7 +596,25 @@ class beam(logging):
         f1 = f10 + (f11 - f10) * w
         f2 = f20 + (f21 - f20) * w
         return f1 + 1j * f2
-    
+
+    @staticmethod
+    def anomalous_term(energy, f1f2_table):
+        """
+        Anomalous term f' - i f'' of the scattering amplitude.
+
+        Absorbing sign for the exp(+ik|r|) phase (time factor exp(-i w t))
+        of every kernel; with exp(+2 pi i h.r) structure factors the same
+        atom is f' + i f''.  Both conventions give the same |F(h)|^2.
+
+        Args:
+            energy (float): Energy in eV.
+            f1f2_table (np.ndarray): Shape (N, 3), columns [Energy_eV, f1, f2].
+
+        Returns:
+            complex: f1 - 1j*f2.
+        """
+        return np.conj(beam.get_f1f2_from_params(energy, f1f2_table))
+
     @staticmethod
     def _build_f0_zero_dict(db_dict_f0_all):
         """
@@ -1312,7 +1331,7 @@ class beam(logging):
             spc (numpy.ndarray): (N,) species labels, in kernel atom order.
             db_f0 (dict): element -> 11 Waasmaier-Kirfel coefficients.
             f0_zero_lookup (dict): element -> f0 at Q = 0.
-            anom_lookup (dict): element -> complex f' + i f''.
+            anom_lookup (dict): element -> complex f' - i f'' (anomalous_term).
 
         Returns:
             tuple: (code (N,) int32, wk (S, 11), f0z (S,), anom (S,) complex).
@@ -2659,20 +2678,28 @@ class beam(logging):
         return mod.get_function('ein_bilinear_kernel')
     # -------------------------------------
 
-    def _auto_select_beams(self, crystal, stage, M_max=2):
+    def _auto_select_beams(self, crystal, stage, M_max=2, F_rel_min=1e-3):
         """
-        Select up to M_max Bragg reflections closest to the Ewald sphere.
+        Select the M_max - 1 reflections most strongly excited by the
+        forward beam.
 
-        Enumerates reciprocal lattice vectors of the crystal (using the
-        conventional cell), transforms them by sample orientation and stage
-        rotation, and ranks them by excitation error.  The forward beam
-        (g = 0) is always included as beam index 0.
+        Enumerates reciprocal lattice vectors of the conventional cell inside
+        the limiting sphere, drops reflections with |F_hkl| < F_rel_min *
+        |F_000| (systematic absences), and ranks the rest by the excitation
+        strength w_g = (k/2) |chi_g| / |s_g|, the first-order amplitude of
+        beam g.  Ranking by |s_g| alone can put an absent reflection, e.g.
+        (020) of a diamond-cubic crystal, ahead of an aligned (220).  The
+        forward beam (g = 0) is always beam index 0.  Without the
+        conventional basis on ``crystal`` the ranking falls back to |s_g|.
 
         Args:
             crystal: Crystal object providing lattice_matrix_conventional (3x3,
-                rows = a, b, c in Angstrom) and lattice_volume_conventional.
+                rows = a, b, c in Angstrom), lattice_volume_conventional and
+                the conventional basis (_lattice_atom_fractional_conventional,
+                _species_conventional).
             stage: Stage object providing rotation (3x3).
             M_max (int): Maximum number of beams including the forward beam.
+            F_rel_min (float): Absence threshold on |F_hkl| / |F_000|.
 
         Returns:
             list[dict]: Length-M list of beam descriptors, each containing:
@@ -2683,6 +2710,9 @@ class beam(logging):
                 - "k_vec": ndarray (3,), beam wavevector k0 + 2*pi*G in physics
                        convention (2*pi/lambda, 1/Angstrom).
                 - "excitation_error": float |s_g| in 1/Angstrom
+                - "F_hkl": complex structure factor of the conventional cell
+                       (None without a basis)
+                - "excitation_strength": float w_g (None without a basis)
         """
         two_pi = 2.0 * np.pi
         lam_A = float(self._wavelength) * 1e10  # meters -> Angstrom
@@ -2720,6 +2750,34 @@ class beam(logging):
         k_max = min(k_max, 6)
         l_max = min(l_max, 6)
 
+        # Conventional basis for F_hkl: f0(|g|/2) + f' - i f'' per site.
+        frac = getattr(crystal, "_lattice_atom_fractional_conventional", None)
+        spc = getattr(crystal, "_species_conventional", None)
+        have_basis = frac is not None and spc is not None and len(spc) > 0
+        if have_basis:
+            frac = np.asarray(frac, dtype=np.float64)
+            spc = [str(s) for s in spc]
+            f0_db = self.parse_f0_db_all('f0_WaasKirf.dat')
+            f1f2_db = self.parse_f1f2_db_all('f1f2_CromerLiberman.dat')
+            if any(s not in f0_db for s in spc):
+                have_basis = False
+        if have_basis:
+            anom = np.array([complex(self.anomalous_term(self._energy, f1f2_db[s]))
+                             if s in f1f2_db else 0j for s in spc])
+            wk = np.array([np.asarray(f0_db[s], dtype=np.float64) for s in spc])
+
+            def _F(hkl, g_mag):
+                ss = (0.5 * g_mag) ** 2
+                f0 = wk[:, 5] + np.sum(wk[:, :5] * np.exp(-wk[:, 6:11] * ss), axis=1)
+                ph = np.exp(-2j * np.pi * (frac @ np.asarray(hkl, dtype=np.float64)))
+                return complex(np.sum((f0 + anom) * ph))
+
+            F_000 = abs(_F((0, 0, 0), 0.0))
+            chi_pref = 2.8179403262e-5 * lam_A * lam_A / (np.pi * V_cell)
+        else:
+            warnings.warn("[_auto_select_beams] crystal has no conventional "
+                          "basis; ranking by |s_g| without an F_hkl filter")
+
         candidates = []
         for h in range(-h_max, h_max + 1):
             for k in range(-k_max, k_max + 1):
@@ -2732,14 +2790,25 @@ class beam(logging):
                         continue
                     k_g = k0 + G_phys
                     s_g = (np.dot(k_g, k_g) - k_mag ** 2) / (2.0 * k_mag)
+                    F_g, w_g = None, None
+                    if have_basis:
+                        F_g = _F((h, k, l), float(np.linalg.norm(G_cryst)))
+                        if abs(F_g) < F_rel_min * F_000:
+                            continue
+                        w_g = 0.5 * k_mag * chi_pref * abs(F_g) / max(abs(s_g), 1e-30)
                     candidates.append({
                         "hkl": (h, k, l),
                         "G": G_cryst.astype(np.float32),
                         "k_vec": k_g.astype(np.float32),
                         "excitation_error": float(abs(s_g)),
+                        "F_hkl": F_g,
+                        "excitation_strength": w_g,
                     })
 
-        candidates.sort(key=lambda c: c["excitation_error"])
+        if have_basis:
+            candidates.sort(key=lambda c: -c["excitation_strength"])
+        else:
+            candidates.sort(key=lambda c: c["excitation_error"])
 
         beams = [{
             "hkl": (0, 0, 0),
@@ -3319,7 +3388,9 @@ class beam(logging):
         For M=1: applies the scalar update E0 *= exp(i*k_A*ob0*chi0).
         For M=2: applies the closed-form 2x2 matrix exponential of
                  i*k_A*[[ob0*chi0, ob0*chi_-h], [ob1*chi_h, ob1*chi0]].
-        For M>2: not yet implemented (PadÃ© path deferred).
+        For M>2: per-pixel exp(i*k_A*diag(ob)*X), X_ab = chi_{g_a - g_b},
+                 by scaling and squaring of a degree-12 Taylor polynomial
+                 (complex128, batched over pixels).
 
         Note on units: ``k_A`` should equal ``k * dz`` for true voxel-density
         chi maps (born_convention=True in _build_structure_factor_maps_gpu).
@@ -3385,8 +3456,44 @@ class beam(logging):
             E_beams[1] = E1_flat.reshape(NyB, NzB)
             return E_beams
 
-        raise NotImplementedError(
-            f"Beam transmission for M={M} > 2 not yet implemented.")
+        NyB, NzB = E_beams[0].shape
+        N = NyB * NzB
+        chi_flat = {}
+        for key in [(a, b) for a in range(M) for b in range(M)]:
+            c = chi_maps_slice[key]
+            if not isinstance(c, cp.ndarray):
+                c = cp.asarray(c, dtype=cp.complex64)
+            chi_flat[key] = c.ravel()
+        E_flat = [E.ravel() for E in E_beams]
+        eye = cp.eye(M, dtype=cp.complex128)
+        blk = 1 << 18
+        out = [cp.empty(N, dtype=cp.complex64) for _ in range(M)]
+        for p0 in range(0, N, blk):
+            p1 = min(N, p0 + blk)
+            A = cp.empty((p1 - p0, M, M), dtype=cp.complex128)
+            for a in range(M):
+                for b in range(M):
+                    A[:, a, b] = (1j * float(k_A) * ob[a]) * \
+                        chi_flat[(a, b)][p0:p1].astype(cp.complex128)
+            nrm = float(cp.max(cp.sum(cp.abs(A), axis=2)))
+            s = int(np.ceil(np.log2(nrm / 0.25))) if nrm > 0.25 else 0
+            if s > 0:
+                A *= 0.5 ** s
+            R = cp.broadcast_to(eye, A.shape).copy()
+            T = R.copy()
+            for n in range(1, 13):
+                T = cp.matmul(T, A) / n
+                R += T
+            for _ in range(s):
+                R = cp.matmul(R, R)
+            v = cp.stack([E_flat[m][p0:p1].astype(cp.complex128) for m in range(M)], axis=1)
+            v = cp.matmul(R, v[:, :, None])[:, :, 0]
+            for m in range(M):
+                out[m][p0:p1] = v[:, m].astype(cp.complex64)
+            del A, R, T, v
+        for m in range(M):
+            E_beams[m] = out[m].reshape(NyB, NzB)
+        return E_beams
 
     def _asp_periodic_gpu(self, field, dy_m, dz_pix_m, z_m, kernel,
                           k_g_axis, k_g_perp_y, k_g_perp_z):
@@ -4481,12 +4588,10 @@ class beam(logging):
             f0_zero_lookup[el_sym] = float(
                 f0p[5] + f0p[0] + f0p[1] + f0p[2] + f0p[3] + f0p[4]
             )
-        # Beam.py propagates exp(+i k.r) (exp(-i w t)); in that convention
-        # the absorbing atomic factor is f0 + f' - i f'', the same sign the
-        # chi_g deposition and the M=1 transmission use.  The channels
-        # interfere, so the LS factor must share the convention.
+        # f0 + f' - i f'' (anomalous_term), the sign of the chi_g deposition
+        # and of the kinematic kernels.
         for el_sym, tbl in db_f1f2.items():
-            anom_lookup[el_sym] = np.conj(self.get_f1f2_from_params(self._energy, tbl))
+            anom_lookup[el_sym] = self.anomalous_term(self._energy, tbl)
 
         # Build kernel with this specific M (cached by build_interaction_kernel)
         if not hasattr(self, "_phase_tol_rad"):
@@ -5910,10 +6015,10 @@ class beam(logging):
             if el not in db_dict_f0_all:
                 continue
             mask = (species_chunk_np == el)
-            # Anomalous term at this beam energy.
+            # Anomalous term f' - i f'' at this beam energy.
             table = db_dict_f1f2_all.get(el, None)
             if table is not None:
-                cplx = self.get_f1f2_from_params(self._energy, table)
+                cplx = self.anomalous_term(self._energy, table)
                 scattering_anom_np_real[mask] = float(cplx.real)
                 scattering_anom_np_imag[mask] = float(cplx.imag)
             f0_params_np[mask] = db_dict_f0_all[el]
@@ -6254,6 +6359,32 @@ class beam(logging):
         kernel((blocks,), (threads,), args, stream=stream)
         return out
     
+    @staticmethod
+    def _detach_traceback(exc):
+        """Drop the tracebacks of exc and its causes so the failed frames, and the device arrays they hold, are freed."""
+        seen = set()
+        e = exc
+        while e is not None and id(e) not in seen:
+            seen.add(id(e))
+            e.__traceback__ = None
+            e = e.__cause__ or e.__context__
+        return exc
+
+    @staticmethod
+    def _release_device_memory(device_id):
+        """Collect garbage, synchronize the device and return CuPy's cached device and pinned memory."""
+        gc.collect()
+        try:
+            with cp.cuda.Device(device_id) as dev:
+                try:
+                    dev.synchronize()
+                except Exception:
+                    pass
+                cp.get_default_memory_pool().free_all_blocks()
+            cp.get_default_pinned_memory_pool().free_all_blocks()
+        except Exception:
+            pass
+
     def interact_beam_gpu(
         self,
         sample,
@@ -6274,7 +6405,12 @@ class beam(logging):
         Kinematic scattering on the GPU(s) with an optional analyser. Chunks are
         split across devices and streamed through the scatter kernel; falls back
         to interact_beam_cpu when CuPy or a GPU is missing. analyser_mode is
-        "off" | "top_hat" | "darwin" or 0 | 1 | 2 (GPU only).
+        "off" | "top_hat" | "darwin" or 0 | 1 | 2 (GPU only). A streaming
+        sample generated on the GPU hands its chunks over in device memory.
+        A worker that fails is retried once, its chunks from zero at half the
+        sub-chunk size after its device memory is freed (RuntimeWarning;
+        counted in self.gpu_worker_retries); a second failure raises
+        RuntimeError rather than returning the other workers' partial sum.
         """
         _analyser_off = (
             analyser_mode is None
@@ -6458,7 +6594,8 @@ class beam(logging):
                     spc_labels = np.asarray(spc_labels, dtype=str)
                     spc = None
                     nA = int(spc_codes.shape[0])
-                    present = spc_labels[np.unique(spc_codes)] if nA else spc_labels[:0]
+                    present = (spc_labels[np.flatnonzero(np.bincount(spc_codes, minlength=spc_labels.size))]
+                               if nA else spc_labels[:0])
                 except TypeError:
                     spc_codes, spc_labels = None, None
                     spc = np.asarray(sample.load_chunk_species(cidx, use_gpu=False))
@@ -6476,19 +6613,27 @@ class beam(logging):
                 except OSError:
                     species_key = None
 
-                _anom_lu = {}                     # element -> f' + i f''
+                _anom_lu = {}                     # element -> f' - i f''
                 for el in present:
                     el = str(el)
                     tbl = db_f1f2.get(el) if el in db_f0 else None
                     if tbl is not None:
                         _anom_lu[str(el)] = complex(
-                            self.get_f1f2_from_params(self._energy, tbl))
+                            self.anomalous_term(self._energy, tbl))
 
                 # A file chunk (flush_size atoms, up to 1e8) is handed to the
                 # device in host slices the card can hold; one slice on a
                 # card with room for the whole chunk.
                 host_slice = hardware.scatter_host_slice_atoms(len(streams))
-                if host_slice < nA:
+                pos_dev_full = None
+                if getattr(sample, "streaming_mode", False) and getattr(sample, "_streaming_use_gpu", False):
+                    # A streamed chunk is generated on this device and stays
+                    # there; the slices below are views of it.
+                    pos_host_full = None
+                    pos_dev_full = sample.load_chunk_positions(cidx, use_gpu=True)
+                    slices = ([(h0, min(h0 + host_slice, nA)) for h0 in range(0, nA, host_slice)]
+                              if host_slice < nA else [(0, nA)])
+                elif host_slice < nA:
                     pos_host_full = np.asarray(sample.load_chunk_positions(cidx, use_gpu=False))
                     slices = [(h0, min(h0 + host_slice, nA)) for h0 in range(0, nA, host_slice)]
                 else:
@@ -6496,15 +6641,18 @@ class beam(logging):
                     slices = [(0, nA)]
                 spc_codes_full, spc_full, nA_full, species_key_full = spc_codes, spc, nA, species_key
                 for (h0, h1) in slices:
-                  if pos_host_full is not None:
+                  if pos_host_full is not None or pos_dev_full is not None:
                     spc_codes = spc_codes_full[h0:h1] if spc_codes_full is not None else None
                     spc = spc_full[h0:h1] if spc_full is not None else None
                     nA = h1 - h0
                     species_key = (species_key_full + (h0, h1)) if species_key_full is not None else None
                   with streams[s_id]:
                     # Positions to device, then the stage transform.
-                    pos = cp.asarray(pos_host_full[h0:h1] if pos_host_full is not None
-                                     else sample.load_chunk_positions(cidx, use_gpu=True), dtype=cp.float32)
+                    if pos_dev_full is not None:
+                        pos = cp.asarray(pos_dev_full[h0:h1], dtype=cp.float32)
+                    else:
+                        pos = cp.asarray(pos_host_full[h0:h1] if pos_host_full is not None
+                                         else sample.load_chunk_positions(cidx, use_gpu=True), dtype=cp.float32)
                     pos = pos @ Rg.T
                     pos += Tg
 
@@ -6605,6 +6753,7 @@ class beam(logging):
                         del sub
                         c0 = c1
                     del pos_m, initial_amp
+                pos_dev_full = None
 
             for st in streams:
                 st.synchronize()
@@ -6618,15 +6767,60 @@ class beam(logging):
             del xg, yg, zg, E0_g, tau_g, phi_g, e1g, e2g, khatg
             gc.collect()
 
-        threads = []
-        for gid, (start_chunk, end_chunk) in enumerate(ranges):
-            cinds = list(range(start_chunk, end_chunk))
-            t = threading.Thread(target=gpu_worker, args=(gid, cinds, gid))
-            t.start()
-            threads.append(t)
+        # A worker that raises never writes partial_results[gid].  Failures are
+        # caught per worker; the failed workers rerun their chunks once from zero
+        # (their accumulators restart) at half the sub-chunk size, and a second
+        # failure raises instead of returning a partial sum.
+        worker_errors = [None] * n_gpus
 
-        for t in threads:
-            t.join()
+        def run_worker(gid, cinds):
+            try:
+                gpu_worker(gid, cinds, gid)
+            except Exception as exc:
+                tb = traceback.extract_tb(exc.__traceback__)
+                where = f"{os.path.basename(tb[-1].filename)}:{tb[-1].lineno} in {tb[-1].name}" if tb else "?"
+                worker_errors[gid] = (self._detach_traceback(exc), where)
+
+        def launch(jobs):
+            threads = []
+            for gid, cinds in jobs:
+                partial_results[gid] = None
+                worker_errors[gid] = None
+                t = threading.Thread(target=run_worker, args=(gid, cinds))
+                t.start()
+                threads.append(t)
+            for t in threads:
+                t.join()
+            return [(gid, cinds) for gid, cinds in jobs
+                    if worker_errors[gid] is not None or partial_results[gid] is None]
+
+        def failure(gid):
+            return worker_errors[gid] or (RuntimeError("worker returned no field"), "?")
+
+        failed = launch([(gid, list(range(start_chunk, end_chunk)))
+                         for gid, (start_chunk, end_chunk) in enumerate(ranges)])
+        if failed:
+            for gid, cinds in failed:
+                err, where = failure(gid)
+                warnings.warn(f"[beam] GPU worker {gid} (device {devices[gid]}) failed at {where}: "
+                              f"{type(err).__name__}: {err}; retrying its {len(cinds)} chunk(s) once "
+                              f"at half the sub-chunk size", RuntimeWarning)
+                self._release_device_memory(devices[gid])
+            self.gpu_worker_retries = getattr(self, "gpu_worker_retries", 0) + len(failed)
+            prev_override = getattr(self, "_scatter_chunk_override", None)
+            self._scatter_chunk_override = max(int(getattr(self, "_kernel_chunk_size", 128)),
+                                               self._scatter_subchunk_size(1, concurrency=_streams_per_gpu) // 2)
+            try:
+                failed = launch(failed)
+            finally:
+                self._scatter_chunk_override = prev_override
+            if failed:
+                for gid, _ in failed:
+                    self._release_device_memory(devices[gid])
+                gid = failed[0][0]
+                err, where = failure(gid)
+                raise RuntimeError(f"[beam] GPU worker {gid} (device {devices[gid]}) failed twice, last at "
+                                   f"{where}: {type(err).__name__}: {err}") from err
 
         for pr in partial_results:
             if pr is not None:
@@ -8481,7 +8675,7 @@ extern "C" __global__ void mosaic_fast(
     const float2* __restrict__ amp_in,
     const float* __restrict__ fpoly,     // panelled f0 coefficients
     const float  anom_x,                 // f'            (species constant)
-    const float  anom_y,                 // f''           (species constant)
+    const float  anom_y,                 // -f''          (species constant)
     const float  f0_zero,                // f0(0)        (species constant)
     const float  rE,
     const float  pol_rate,
