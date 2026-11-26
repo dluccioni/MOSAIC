@@ -4356,6 +4356,11 @@ class beam(logging):
                 warnings.warn(msg)
 
         # ---------------- 1b. Slicing --------------------------------------
+        # M = 1 uses the legacy column-integral chi_0, except on a periodic
+        # cell: that deposition neither wraps nor keeps the atoms of a 1 x 1
+        # grid (0 <= iu <= NyB - 1), so the periodic case takes the wrapped
+        # voxel-density maps of the M > 1 path.
+        legacy_m1 = (M == 1) and not periodic
         delta_list_cached = None
         beta_list_cached = None
         if thickness_A <= 0.0:
@@ -4364,7 +4369,7 @@ class beam(logging):
         elif n_slices is not None:
             n_final = int(max(1, n_slices))
             edges_A = np.linspace(s_min_A, s_max_A, n_final + 1, dtype=np.float32)
-        elif M == 1:
+        elif legacy_m1:
             (n_final, edges_A,
              delta_list_cached, beta_list_cached, _) = \
                 self._auto_slice_count_linear_regime(
@@ -4422,7 +4427,7 @@ class beam(logging):
         dc_phase = [r * dz_A for r in dc_rate]
 
         # ---------------- 3. Build chi maps --------------------------------
-        # M=1: legacy column-integral chi_0 from _compute_beam_slice_integrals_*.
+        # M=1 (not periodic): legacy column-integral chi_0 from _compute_beam_slice_integrals_*.
         #      Transmission step uses k_A = kA = 2*pi/lambda (no dz; dz is
         #      absorbed into the column-integral chi).  Legacy convention,
         #      used by the M=1 path (atomic_transmission and friends).
@@ -4433,7 +4438,7 @@ class beam(logging):
         #      2*pi/lambda * dz_A: the (1/pi) in the chi prefactor (Eq. 7)
         #      pairs with the (pi) in the transmission propagator, and 2*pi
         #      doubles the Pendellosung frequency.
-        if M == 1:
+        if legacy_m1:
             transmission_k_A = float(kA)
             if thickness_A > 0.0:
                 if delta_list_cached is None or beta_list_cached is None:
