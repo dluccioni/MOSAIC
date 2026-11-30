@@ -4007,13 +4007,22 @@ class beam(logging):
         return lo, hi
 
     def _averaged_chi(self, sample, stage, s_min_A, s_max_A, g_list, kernel_radius=0,
-                      periodic=False, occupied=0.9, energy_eV=None):
+                      periodic=False, occupied=0.9, energy_eV=None, cache=None):
         """
         Mean chi_0, chi_g, chi_-g of the averaged crystal over the occupied
-        cells (|chi_0| above ``occupied`` times its maximum), one full-depth
-        slice deposited in float64 (a float32 accumulator loses ~2 % once a
-        cell holds ~1e6 atoms).  ``energy_eV``: another photon energy (e.g. a
-        fluorescence line) instead of the beam's.
+        cells (|chi_0| above ``occupied`` times its maximum) of one full-depth
+        slice on the beam grid, TSC weights in float64 (a float32 accumulator
+        loses ~2 % once a cell holds ~1e6 atoms).
+
+        chi_0 from the atoms per cell and species n_s; chi_g, the occupied-cell
+        mean of the deposited chi_g map, as a sum over atoms,
+            chi_g = -C sum_s f_s(|g|, E) S_s(g) / N_occ,
+            S_s(g) = sum_{j in s} m_j exp(-2 pi i g.r_j),
+        m_j the TSC weight of atom j on the occupied cells; chi_-g with
+        conj(S_s).  n_s and S_s hold for every energy; with ``cache`` (a
+        pass1_cache) they are kept for the sample's thermal state, the stage
+        and the beam grid, S_s per occupied-cell mask and g.  ``energy_eV``:
+        another photon energy (e.g. a fluorescence line) instead of the beam's.
 
         Returns:
             (chi0, [(chi_g, chi_-g) per g in g_list])
@@ -4022,7 +4031,6 @@ class beam(logging):
         lam_A = (float(self._wavelength) if energy_eV is None
                  else float(self._hq * self._c / E_eV)) * 1e10
         r_e_A = 2.81794092e-5
-        edges = np.array([s_min_A, s_max_A], dtype=np.float64)
         C = r_e_A * lam_A ** 2 / (np.pi * float(self._beam_du) * float(self._beam_dv)
                                   * max(float(s_max_A - s_min_A), 1e-30))
         db_f0 = self.parse_f0_db_all('f0_WaasKirf.dat')
@@ -4040,39 +4048,192 @@ class beam(logging):
                 an = self._anomalous_sharp(E_eV, el, db_f1f2[el])
             return f0 + an
 
-        gs = [np.asarray(g, dtype=np.float64) for g in g_list]
-
-        def _weights(first, idx):
-            def _w(pos_g, codes, labels):
-                out = {}
-                if first:
-                    out["c0"] = cp.asarray(np.array([_f(s, 0.0) for s in labels]))[codes]
-                for i in idx:
-                    g = gs[i]
-                    fg = cp.asarray(np.array([_f(s, float(np.linalg.norm(g))) for s in labels]))[codes]
-                    ph = 2.0 * np.pi * (pos_g @ cp.asarray(g))
-                    out[f"g{i}"] = fg * cp.exp(-1j * ph)
-                    out[f"m{i}"] = fg * cp.exp(1j * ph)
-                return out
-            return _w
-
-        # chi_0 and the g' in groups of 4: per-atom weights of a whole chunk are
-        # held at once (16 B per atom and weight; one chunk can hold 4e6 atoms)
-        chi0, mask, out = None, None, []
-        for a0 in range(0, max(len(gs), 1), 4):
-            idx = list(range(a0, min(a0 + 4, len(gs))))
-            dep = self._deposit_cells_gpu(sample, stage, edges, periodic, _weights(a0 == 0, idx))
-            if a0 == 0:
-                c0 = -C * np.asarray(dep["c0"][0], dtype=np.complex128)
-                a = np.abs(c0)
-                mask = a >= occupied * a.max()
-                chi0 = complex(c0[mask].mean())
-            for i in idx:
-                cg = -C * np.asarray(dep[f"g{i}"][0], dtype=np.complex128)
-                cmg = -C * np.asarray(dep[f"m{i}"][0], dtype=np.complex128)
-                out.append((complex(cg[mask].mean()), complex(cmg[mask].mean())))
-            del dep
+        key = self._chi_state_key(sample, stage, periodic)
+        store = cache.get("averaged_chi") if isinstance(cache, dict) else None
+        if store is None or store["key"] != key:
+            store = {"key": key, "counts": None, "sums": {}}
+            if isinstance(cache, dict):
+                cache["averaged_chi"] = store
+        if store["counts"] is None:
+            store["counts"] = self._species_cell_counts(sample, stage, periodic)
+        labels, n_s = store["counts"]
+        f_0 = np.array([_f(s, 0.0) for s in labels], dtype=np.complex128)
+        c0 = -C * np.tensordot(f_0, n_s, axes=1)
+        a = np.abs(c0)
+        mask = a >= occupied * a.max()
+        chi0 = complex(c0[mask].mean())
+        gs = [np.asarray(g, dtype=np.float64).reshape(3) for g in g_list]
+        if not gs:
+            return chi0, []
+        sums = store["sums"].setdefault((mask.shape, np.packbits(mask).tobytes()), {})
+        gkeys = [tuple(g.tolist()) for g in gs]
+        new = [k for k in dict.fromkeys(gkeys) if k not in sums]
+        if new:
+            sums.update(zip(new, self._masked_lattice_sums(sample, stage, periodic, mask,
+                                                            np.array(new), labels)))
+        n_occ = float(np.count_nonzero(mask))
+        out = []
+        for g, k in zip(gs, gkeys):
+            fg = np.array([_f(s, float(np.linalg.norm(g))) for s in labels], dtype=np.complex128)
+            S = sums[k]
+            out.append((complex(-C * np.sum(fg * S) / n_occ),
+                        complex(-C * np.sum(fg * np.conj(S)) / n_occ)))
         return chi0, out
+
+    _CHI_STATE_ATTRS = ("enable_temp", "temp_params", "_phonon_cfg", "_thermal_expansion_enabled",
+                        "_thermal_expansion_alpha", "_thermal_expansion_alpha_xyz",
+                        "_thermal_expansion_T_ref", "_temp_mass_amu", "_temp_theta_E_K",
+                        "_temp_theta_D_K")
+
+    def _chi_state_key(self, sample, stage, periodic):
+        """Key of the _averaged_chi store: sample object and thermal model, stage, beam grid."""
+        def _b(v):
+            return np.asarray(v, dtype=np.float64).tobytes()
+        return (id(sample), str(getattr(sample, "directory", "")), int(sample.chunk_total or 0),
+                tuple(repr(getattr(sample, a, None)) for a in self._CHI_STATE_ATTRS),
+                _b(stage.rotation), _b(stage.translation), _b(self._beam_e1), _b(self._beam_e2),
+                float(self._beam_du), float(self._beam_dv), int(self._beam_Ny), int(self._beam_Nz),
+                float(self._beam_uc), float(self._beam_vc), bool(periodic))
+
+    @staticmethod
+    def _tsc_weight(d):
+        """TSC weight of a grid node at distance d (cells)."""
+        w = cp.zeros_like(d)
+        m0 = d <= 0.5
+        w[m0] = 0.75 - d[m0] * d[m0]
+        m1 = (~m0) & (d <= 1.5)
+        t = 1.5 - d[m1]
+        w[m1] = 0.5 * t * t
+        return w
+
+    def _beam_grid_atoms(self, sample, stage, periodic, labels, batch_atoms=2_000_000):
+        """
+        Atoms on the beam grid (one full-depth slice) in batches of
+        ``batch_atoms``: (lab float64 positions (n, 3), species index into
+        ``labels`` (extended in place), TSC tuple (ic, jc, wu, wv) for
+        _tsc_nodes).
+        """
+        du, dv = float(self._beam_du), float(self._beam_dv)
+        R_g = cp.asarray(np.asarray(stage.rotation, dtype=np.float64))
+        T_g = cp.asarray(np.asarray(stage.translation, dtype=np.float64))
+        e1_g = cp.asarray(np.asarray(self._beam_e1, dtype=np.float64))
+        e2_g = cp.asarray(np.asarray(self._beam_e2, dtype=np.float64))
+        uc, vc = float(self._beam_uc), float(self._beam_vc)
+        bs = max(1, int(batch_atoms))
+        for cid in range(1, int(sample.chunk_total or 0) + 1):
+            pos = sample.load_chunk_positions(cid, use_gpu=False)
+            if pos is None or pos.size == 0:
+                continue
+            codes, labs = sample.load_chunk_species(cid, use_gpu=False, codes=True)
+            lut = np.zeros(max(len(labs), 1), dtype=np.int32)
+            for i, s in enumerate(str(v) for v in labs):
+                if s not in labels:
+                    labels.append(s)
+                lut[i] = labels.index(s)
+            code = lut[np.asarray(codes).astype(np.int64)]
+            for a in range(0, int(pos.shape[0]), bs):
+                pos_g = cp.asarray(pos[a:a + bs], dtype=cp.float64) @ R_g.T + T_g
+                iu = (pos_g @ e1_g) / du + uc
+                iv = (pos_g @ e2_g) / dv + vc
+                ic = cp.floor(iu + 0.5).astype(cp.int64)
+                jc = cp.floor(iv + 0.5).astype(cp.int64)
+                wu = [self._tsc_weight(cp.abs(iu - (ic + o))) for o in (-1, 0, 1)]
+                wv = [self._tsc_weight(cp.abs(iv - (jc + o))) for o in (-1, 0, 1)]
+                del iu, iv
+                yield pos_g, cp.asarray(code[a:a + bs]), (ic, jc, wu, wv)
+                del pos_g, ic, jc, wu, wv
+            del pos, codes, code
+            cp.get_default_memory_pool().free_all_blocks()
+
+    @staticmethod
+    def _tsc_nodes(tsc, periodic, NyB, NzB):
+        """The 9 TSC nodes: (flat cell index, weight, in-grid mask or None when periodic); index 0 off the grid."""
+        ic, jc, wu, wv = tsc
+        for di, o in enumerate((-1, 0, 1)):
+            ii = ic + o
+            for dj, p in enumerate((-1, 0, 1)):
+                jj = jc + p
+                fac = wu[di] * wv[dj]
+                if periodic:
+                    yield cp.mod(ii, NyB) * NzB + cp.mod(jj, NzB), fac, None
+                else:
+                    ok = (ii >= 0) & (ii < NyB) & (jj >= 0) & (jj < NzB) & (fac > 0)
+                    yield cp.where(ok, ii * NzB + jj, 0), fac, ok
+
+    def _species_cell_counts(self, sample, stage, periodic, batch_atoms=2_000_000):
+        """Atoms per beam-grid cell and species over the full depth (TSC, float64): (labels, (S, NyB, NzB))."""
+        NyB, NzB = int(self._beam_Ny), int(self._beam_Nz)
+        labels, acc = [], []
+        for pos_g, code, tsc in self._beam_grid_atoms(sample, stage, periodic, labels, batch_atoms):
+            acc += [cp.zeros(NyB * NzB, dtype=cp.float64) for _ in range(len(labels) - len(acc))]
+            sp = [int(s) for s in cp.asnumpy(cp.unique(code))]
+            sel = [(s, None if len(sp) == 1 else cp.nonzero(code == s)[0]) for s in sp]
+            for flat, fac, ok in self._tsc_nodes(tsc, periodic, NyB, NzB):
+                for s, ix in sel:
+                    f_, w_, k_ = (flat, fac, ok) if ix is None else (
+                        flat[ix], fac[ix], None if ok is None else ok[ix])
+                    if k_ is not None:
+                        f_, w_ = f_[k_], w_[k_]
+                    cupyx.scatter_add(acc[s], f_, w_)
+            del pos_g, code, tsc, sel
+        counts = (np.stack([cp.asnumpy(a).reshape(NyB, NzB) for a in acc]) if acc
+                  else np.zeros((0, NyB, NzB)))
+        return labels, counts
+
+    _PHASE_CS_SRC = ("double sv, cv; sincos(6.283185307179586 * (x * gx + y * gy + z * gz), &sv, &cv); "
+                     "c = cv; s = sv;")
+    _phase_cs = None
+
+    @classmethod
+    def _phase_cs_kernel(cls):
+        """cos and sin of 2 pi g.r, float64, broadcast over (atoms, 1) x (1, g)."""
+        if cls._phase_cs is None:
+            cls._phase_cs = cp.ElementwiseKernel(
+                "float64 x, float64 y, float64 z, float64 gx, float64 gy, float64 gz",
+                "float64 c, float64 s", cls._PHASE_CS_SRC, "mosaic_phase_cs")
+        return cls._phase_cs
+
+    def _masked_lattice_sums(self, sample, stage, periodic, mask, g_arr, labels,
+                             batch_atoms=2_000_000, block_bytes=2 ** 28):
+        """
+        S_s(g) = sum_{j in s} m_j exp(-2 pi i g.r_j) per species of ``labels``
+        and g (rows of g_arr, 1/A lab, no 2 pi), m_j the TSC weight of atom j
+        on the cells of ``mask`` (NyB, NzB): (Ng, S) complex128.  cos / sin
+        blocks of at most ``block_bytes``.
+        """
+        NyB, NzB = int(self._beam_Ny), int(self._beam_Nz)
+        G = cp.asarray(np.asarray(g_arr, dtype=np.float64).reshape(-1, 3))
+        Ng = int(G.shape[0])
+        maskf = cp.asarray(np.asarray(mask, dtype=np.float64).reshape(-1))
+        acc = cp.zeros((Ng, len(labels)), dtype=cp.complex128)
+        kern = self._phase_cs_kernel()
+        labs = list(labels)
+        for pos_g, code, tsc in self._beam_grid_atoms(sample, stage, periodic, labs, batch_atoms):
+            if len(labs) != len(labels):
+                raise ValueError(f"species {labs[len(labels):]} missing from the cell counts")
+            m = cp.zeros(int(pos_g.shape[0]), dtype=cp.float64)
+            for flat, fac, ok in self._tsc_nodes(tsc, periodic, NyB, NzB):
+                v = fac * maskf[flat]
+                m += v if ok is None else cp.where(ok, v, 0.0)
+            keep = cp.nonzero(m)[0]
+            if int(keep.size) < int(m.size):
+                pos_g, code, m = pos_g[keep], code[keep], m[keep]
+            n = int(m.size)
+            if n == 0:
+                continue
+            sp = [int(s) for s in cp.asnumpy(cp.unique(code))]
+            W = m[None, :] if len(sp) == 1 else cp.stack([cp.where(code == s, m, 0.0) for s in sp])
+            x, y, z = (cp.ascontiguousarray(pos_g[:, i])[:, None] for i in range(3))
+            kb = max(1, min(Ng, int(block_bytes) // (16 * n)))
+            for b0 in range(0, Ng, kb):
+                Gb = G[b0:b0 + kb]
+                c, s = kern(x, y, z, Gb[None, :, 0], Gb[None, :, 1], Gb[None, :, 2])
+                re, im = W @ c, W @ s
+                for i, si in enumerate(sp):
+                    acc[b0:b0 + kb, si] += re[i] - 1j * im[i]
+                del c, s, re, im
+            del pos_g, code, tsc, m, keep, W, x, y, z
+        return cp.asnumpy(acc)
 
     def _deposit_cells_gpu(self, sample, stage, edges_A, periodic, weights):
         """
@@ -4099,15 +4260,7 @@ class beam(logging):
         edges_g = cp.asarray(np.asarray(edges_A, dtype=np.float64))
         uc, vc = float(self._beam_uc), float(self._beam_vc)
         acc = {}
-
-        def _tsc_w(d):
-            w = cp.zeros_like(d)
-            m0 = d <= 0.5
-            w[m0] = 0.75 - d[m0] * d[m0]
-            m1 = (~m0) & (d <= 1.5)
-            t = 1.5 - d[m1]
-            w[m1] = 0.5 * t * t
-            return w
+        _tsc_w = self._tsc_weight
 
         for cid in range(1, int(sample.chunk_total or 0) + 1):
             spc = np.asarray(sample.load_chunk_species(cid, use_gpu=False))
@@ -4279,7 +4432,7 @@ class beam(logging):
         return [mu[i].astype(np.float32) for i in range(nS)], info
 
     def _outgoing_wave_tables(self, sample, stage, detector, beam_info, periodic,
-                              s_min_A, s_max_A, kernel_radius, spec):
+                              s_min_A, s_max_A, kernel_radius, spec, chi_cache=None):
         """
         Launch tables of the outgoing distorted wave (OUT_WAVE kernel).
 
@@ -4317,6 +4470,7 @@ class beam(logging):
                 default, or "pi": coupling times cos 2theta), kossel_ranks
                 (int, default 1: the valid branch nearest each direction in
                 Darwin half-widths; n > 1: the n nearest, ascending).
+            chi_cache (dict or None): pass1_cache for the _averaged_chi store.
 
         Returns:
             dict: nf, face (3, 3) float32, pixf (Npix, 3, 7) float32,
@@ -4352,7 +4506,7 @@ class beam(logging):
         else:
             chi0_dep, chig_list = self._averaged_chi(
                 sample, stage, s_min_A, s_max_A, kossel, kernel_radius, periodic,
-                energy_eV=e_ow)
+                energy_eV=e_ow, cache=chi_cache)
             if chig_in is not None:
                 chig_list = list(chig_in)
         pol_pi = str(spec.get("pol", "sigma")).lower() == "pi"
@@ -5520,7 +5674,8 @@ void fluor_depth_sum(const int nd, const int nb,
                 sig_l = (float(line["cross_section_A2"]) if "cross_section_A2" in line
                          else float(line["yield"]) * sig_a[s])
                 chi0_l, chig_l = self._averaged_chi(sample, stage, s_min_A, s_max_A, gk,
-                                                    kernel_radius, periodic, energy_eV=E_l)
+                                                    kernel_radius, periodic, energy_eV=E_l,
+                                                    cache=ctx["cache"])
                 spec = {"chi0": chi0_l, "energy_eV": E_l, "fresnel": fresnel,
                         "kossel_window": kossel_window, "far_field_centre": centre}
                 Bn = bins[s]
@@ -5911,7 +6066,7 @@ void fluor_depth_sum(const int nd, const int nb,
                      else np.zeros_like(one))
             pol = self._incoherent_polarization(r_hat, polarization)
             chi0 = self._averaged_chi(sample, stage, ctx["s_min_A"], ctx["s_max_A"], [],
-                                      ctx["kernel_radius"], ctx["periodic"])[0]
+                                      ctx["kernel_radius"], ctx["periodic"], cache=ctx["cache"])[0]
             spec = {"chi0": chi0, "energy_eV": float(self._energy), "fresnel": True,
                     "far_field_centre": centre}
             n_eff, _ = self._exit_sum(sample, stage, ctx, pts, spec, dep, W,
@@ -6118,7 +6273,7 @@ void fluor_depth_sum(const int nd, const int nb,
                     xs, Ss = np.concatenate([[0.0], xs]), np.concatenate([[0.0], Ss])
                 S[s] = np.interp(x, xs, Ss)
             chi0_in = self._averaged_chi(sample, stage, ctx["s_min_A"], ctx["s_max_A"], [],
-                                         ctx["kernel_radius"], ctx["periodic"])[0]
+                                         ctx["kernel_radius"], ctx["periodic"], cache=ctx["cache"])[0]
 
             def _F(e):
                 f = self._species_factors(list(frac), np.zeros(1), e)
@@ -7035,7 +7190,7 @@ void fluor_depth_sum(const int nd, const int nb,
                 ow_spec["chi0"] = pass1_cache["ow_chi0"]
             ow_tab = self._outgoing_wave_tables(
                 sample, stage, detector, beam_info, periodic, s_min_A, s_max_A,
-                kernel_radius, ow_spec)
+                kernel_radius, ow_spec, chi_cache=(pass1_cache if keep_store else None))
             if keep_store:
                 pass1_cache["ow_chi0"] = ow_tab["info"]["chi0"]
             if diag is not None:
