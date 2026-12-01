@@ -1643,7 +1643,10 @@ class beam(logging):
 
     def build_interaction_kernel(self, series_terms: int | None = None,
                                  force_mode: str | None = None,
-                                 m_beams: int = 1):
+                                 m_beams: int = 1,
+                                 out_wave: bool = False,
+                                 ow_nf: int = 1,
+                                 ow_kossel: bool = False):
         """
         Build and cache the FP32-only kinematic interaction CUDA kernel.
 
@@ -1653,6 +1656,11 @@ class beam(logging):
             force_mode (str or None): "series" or "exact"; None uses
                 self._global_use_series.
             m_beams (int): Beam channels per atom compiled into the kernel.
+            out_wave (bool): Compile the outgoing-distorted-wave variant
+                (per-atom exit factor, Kossel branch); it takes five extra
+                launch arguments (see atomic_scattering_dynamical).
+            ow_nf (int): Face pairs compiled into the out_wave kernel (1-3).
+            ow_kossel (bool): Compile the Kossel branch.
 
         Returns:
             cupy.RawKernel: Compiled interaction kernel.
@@ -1693,6 +1701,11 @@ class beam(logging):
         # channel 0 only; the multi-beam path needs per-channel factors.
         if M_compile > 1:
             stage_c = 0
+        ow = int(bool(out_wave))
+        ow_nf_c = int(min(3, max(1, ow_nf))) if ow else 1
+        ow_k_c = int(bool(ow_kossel)) if ow else 0
+        if ow:
+            stage_c = 0
         chunk_size = int(getattr(self, "_kernel_chunk_size", 128))
         unroll     = int(getattr(self, "_kernel_unroll", 4))
         maxreg     = getattr(self, "_kernel_maxreg", None)
@@ -1714,7 +1727,7 @@ class beam(logging):
             self._interaction_kernel_cache = {}
         key = ("v4_polvec", N, global_use_series, M_compile,
                chunk_size, unroll, maxreg, n_pro, pro_mode, stage_c,
-               pol_explicit, pol_deg, pol_ex, pol_ey, pol_ez)
+               pol_explicit, pol_deg, pol_ex, pol_ey, pol_ez, ow, ow_nf_c, ow_k_c)
         if key in self._interaction_kernel_cache:
             return self._interaction_kernel_cache[key]
 
@@ -1755,6 +1768,20 @@ class beam(logging):
         // default; 0 is bit-identical to the unfactored form.
         #ifndef STAGE_C
         #define STAGE_C 0
+        #endif
+
+        // Outgoing distorted wave (exit refraction/absorption per atom, and an
+        // optional two-beam Kossel branch).  0 compiles the plain
+        // free-space emission and the original launch signature.
+        #ifndef OUT_WAVE
+        #define OUT_WAVE 0
+        #endif
+        // face pairs (1..3) and Kossel branch compiled into the OUT_WAVE kernel
+        #ifndef OW_NF
+        #define OW_NF 1
+        #endif
+        #ifndef OW_KOSSEL
+        #define OW_KOSSEL 0
         #endif
 
         // M_BEAMS_COMPILE is the per-atom amplitude vector length.  M=1
@@ -1926,6 +1953,71 @@ class beam(logging):
             return poly;
         }
 
+#if OUT_WAVE
+        // Channel sum of one atom into one outgoing branch with wavevector
+        // k r_hat - S (S = 0 for the direct wave, 2 pi g' for a Kossel
+        // branch): channel m scatters k_m into it with Q_m = |k r_hat - S - k_m|.
+        // A channel with Q_m^2 < qfw2 is a forward channel of the averaged
+        // crystal; the outgoing distorted wave carries its content, so it is
+        // skipped.  cgm/sgm hold exp(2 pi i g_m . r_a) per channel.
+        __device__ __forceinline__ float2 ow_chan_sum(
+            float rhx, float rhy, float rhz,
+            float shx, float shy, float shz,
+            float k_global,
+            const float* __restrict__ g_vecs_in,
+            const float* param_ptr, float2 anm, float f0z,
+            const float2* amp, const float* cgm, const float* sgm,
+            int remove_forward, float Q_cut, float qfw2,
+            int apply_polarization, float p_pol,
+            float e_px, float e_py, float e_pz)
+        {
+            float re = 0.0f, im = 0.0f;
+            const float kox = k_global * rhx - shx;
+            const float koy = k_global * rhy - shy;
+            const float koz = k_global * rhz - shz;
+            const float kon = sqrtf(fmaf(koz, koz, fmaf(koy, koy, kox * kox)));
+            const float ikon = (kon > 0.0f) ? (1.0f / kon) : 0.0f;
+            const float ox_ = kox * ikon, oy_ = koy * ikon, oz_ = koz * ikon;
+            #pragma unroll
+            for (int m = 0; m < M_BEAMS_COMPILE; ++m) {
+                const float Gx = TWOPI_H * g_vecs_in[m*3 + 0];
+                const float Gy = TWOPI_H * g_vecs_in[m*3 + 1];
+                const float Gz = TWOPI_H * g_vecs_in[m*3 + 2];
+                const float kmx = k_global + Gx, kmy = Gy, kmz = Gz;
+                const float qmx = kox - kmx, qmy = koy - kmy, qmz = koz - kmz;
+                const float Qm2 = fmaf(qmz, qmz, fmaf(qmy, qmy, qmx * qmx));
+                if (Qm2 < qfw2) continue;
+                const float Q_m = sqrtf(fmaxf(Qm2, 0.0f));
+                float2 s_m;
+                s_m.x = get_f0_from_params(Q_m, param_ptr) + anm.x;
+                s_m.y = anm.y;
+                if (m == 0 && remove_forward && (Q_m < Q_cut)) {
+                    s_m.x -= (f0z + anm.x);
+                    s_m.y -= anm.y;
+                }
+                if (apply_polarization) {
+                    const float kmn = sqrtf(fmaf(kmz, kmz, fmaf(kmy, kmy, kmx * kmx)));
+                    const float inv_kmn = (kmn > 0.0f) ? (1.0f / kmn) : 0.0f;
+                    const float cm = (kmx * ox_ + kmy * oy_ + kmz * oz_) * inv_kmn;
+                    const float cx_ = e_py * oz_ - e_pz * oy_;
+                    const float cy_ = e_pz * ox_ - e_px * oz_;
+                    const float cz_ = e_px * oy_ - e_py * ox_;
+                    const float s2_ = fmaf(cz_, cz_, fmaf(cy_, cy_, cx_ * cx_));
+                    float P = fmaf(0.5f * (1.0f - p_pol), 1.0f + cm * cm, p_pol * s2_);
+                    P = fminf(1.0f, fmaxf(0.0f, P));
+                    const float sc = (P > 0.0f) ? (P * rsqrtf(P)) : 0.0f;
+                    s_m.x *= sc; s_m.y *= sc;
+                }
+                const float2 Eg = amp[m];
+                const float er = Eg.x * cgm[m] - Eg.y * sgm[m];
+                const float ei = Eg.x * sgm[m] + Eg.y * cgm[m];
+                re += er * s_m.x - ei * s_m.y;
+                im += er * s_m.y + ei * s_m.x;
+            }
+            return make_float2(re, im);
+        }
+#endif
+
         // analyser_kind: 0=off, 1=top_hat, 2=darwin
         // g_vecs_in: (M_BEAMS_COMPILE * 3) floats in 1/m, the reciprocal-
         // lattice vectors for the per-atom M-channel coherent sum (Eq. 13 of
@@ -1961,7 +2053,24 @@ class beam(logging):
             const float  darwin_halfwidth_rad,
             const float* __restrict__ g_vecs_in,  // (M * 3) floats in 1/m
             const int    apply_origin,            // 0 = legacy single origin
-            const float* __restrict__ chunk_org)  // (nChunks * 3) floats, m
+            const float* __restrict__ chunk_org   // (nChunks * 3) floats, m
+#if OUT_WAVE
+            // Outgoing distorted wave.  ow_face: 3 face-pair unit normals
+            // (lab).  ow_pixf, per pixel and face pair, 7 floats: exit side
+            // (+1 / -1 / 0 = none), exit-plane coordinate n.r (m),
+            // 1/gamma, kappa (re, im, 1/m), Fresnel t (re, im); the factor is
+            // t exp(i kappa d), d the depth below the exit plane.  ow_pixb,
+            // per pixel, 18 floats of the Kossel branch on face pair 0:
+            // on, g' (1/m, no 2 pi), lambda_1, lambda_2 (1/m), zeta_1,
+            // zeta_2 (m), a_1, a_2, b_1, b_2; A_0 = sum a_j e^{lambda_j (d - zeta_j)},
+            // A_g likewise with b_j.
+            , const int    ow_nf
+            , const float* __restrict__ ow_face
+            , const float* __restrict__ ow_pixf
+            , const float  ow_qfw2
+            , const float* __restrict__ ow_pixb
+#endif
+            )
         {
             const float rE_F = 2.81794092e-15f;
 
@@ -2064,6 +2173,48 @@ class beam(logging):
                 if (cen_norm > 0.0f) { float invC = 1.0f / cen_norm; cx = centre_x*invC; cy = centre_y*invC; cz = centre_z*invC; }
                 cos_accept = cosf(accept_angle_rad);
             }
+
+#if OUT_WAVE
+            float ow_nx[OW_NF], ow_ny[OW_NF], ow_nz[OW_NF], ow_sg[OW_NF], ow_bd[OW_NF], ow_ig[OW_NF];
+            float ow_kr[OW_NF], ow_ki[OW_NF], ow_tr[OW_NF], ow_ti[OW_NF];
+            #pragma unroll
+            for (int f = 0; f < OW_NF; ++f) {
+                ow_nx[f] = 0.0f; ow_ny[f] = 0.0f; ow_nz[f] = 0.0f;
+                ow_sg[f] = 0.0f; ow_bd[f] = 0.0f; ow_ig[f] = 0.0f;
+                ow_kr[f] = 0.0f; ow_ki[f] = 0.0f; ow_tr[f] = 1.0f; ow_ti[f] = 0.0f;
+            }
+            if (valid_pixel) {
+                #pragma unroll
+                for (int f = 0; f < OW_NF; ++f) {
+                    if (f < ow_nf) {
+                        ow_nx[f] = ow_face[f*3 + 0];
+                        ow_ny[f] = ow_face[f*3 + 1];
+                        ow_nz[f] = ow_face[f*3 + 2];
+                        const float* pf = &ow_pixf[(pidx * 3 + f) * 7];
+                        ow_sg[f] = pf[0]; ow_bd[f] = pf[1]; ow_ig[f] = pf[2];
+                        ow_kr[f] = pf[3]; ow_ki[f] = pf[4]; ow_tr[f] = pf[5]; ow_ti[f] = pf[6];
+                    }
+                }
+            }
+#if OW_KOSSEL
+            float b_on = 0.0f, b_gx = 0.0f, b_gy = 0.0f, b_gz = 0.0f;
+            float b_l1r = 0.0f, b_l1i = 0.0f, b_l2r = 0.0f, b_l2i = 0.0f;
+            float b_z1 = 0.0f, b_z2 = 0.0f;
+            float b_a1r = 0.0f, b_a1i = 0.0f, b_a2r = 0.0f, b_a2i = 0.0f;
+            float b_b1r = 0.0f, b_b1i = 0.0f, b_b2r = 0.0f, b_b2i = 0.0f;
+            if (valid_pixel) {
+                const float* pb = &ow_pixb[pidx * 18];
+                b_on = pb[0];
+                if (b_on != 0.0f) {
+                    b_gx = pb[1];  b_gy = pb[2];  b_gz = pb[3];
+                    b_l1r = pb[4]; b_l1i = pb[5]; b_l2r = pb[6]; b_l2i = pb[7];
+                    b_z1 = pb[8];  b_z2 = pb[9];
+                    b_a1r = pb[10]; b_a1i = pb[11]; b_a2r = pb[12]; b_a2i = pb[13];
+                    b_b1r = pb[14]; b_b1i = pb[15]; b_b2r = pb[16]; b_b2i = pb[17];
+                }
+            }
+#endif
+#endif
 
             // Shared memory: every thread, valid pixel or not, takes part in
             // the loads and reaches every __syncthreads below.
@@ -2203,6 +2354,52 @@ class beam(logging):
                     upx = qx * invR0p; upy = qy * invR0p; upz = qz * invR0p;
                 }
 
+#if OUT_WAVE
+                // Exit depth and factor D = t exp(i kappa d) of the chunk
+                // origin per face pair; atoms then add exp(i kappa delta) for
+                // their offset delta (small argument when origins are on).
+                float ow_do[OW_NF], ow_Dr[OW_NF], ow_Di[OW_NF];
+#if OW_KOSSEL
+                float bsg_o = 0.0f, bcg_o = 1.0f;
+                float b_e1r = 1.0f, b_e1i = 0.0f, b_e2r = 1.0f, b_e2i = 0.0f;
+#endif
+                {
+                    float ox_ = 0.0f, oy_ = 0.0f, oz_ = 0.0f;
+                    if (apply_origin && valid_pixel) {
+                        ox_ = chunk_org[cidx*3 + 0];
+                        oy_ = chunk_org[cidx*3 + 1];
+                        oz_ = chunk_org[cidx*3 + 2];
+                    }
+                    #pragma unroll
+                    for (int f = 0; f < OW_NF; ++f) {
+                        const float so = fmaf(ow_nz[f], oz_, fmaf(ow_ny[f], oy_, ow_nx[f] * ox_));
+                        ow_do[f] = ow_sg[f] * (ow_bd[f] - so);
+                        float sn = 0.0f, cs = 1.0f, mg = 1.0f;
+                        if (apply_origin && valid_pixel && ow_sg[f] != 0.0f) {
+                            sincos_k_times_reduced(ow_kr[f], ow_do[f], sn, cs);
+                            mg = __expf(-ow_ki[f] * ow_do[f]);
+                        }
+                        const float er = mg * cs, ei = mg * sn;
+                        ow_Dr[f] = ow_tr[f] * er - ow_ti[f] * ei;
+                        ow_Di[f] = ow_tr[f] * ei + ow_ti[f] * er;
+                    }
+#if OW_KOSSEL
+                    if (valid_pixel && b_on != 0.0f) {
+                        sincos_2pi_dot_g_r(b_gx, b_gy, b_gz, ox_, oy_, oz_, bsg_o, bcg_o);
+                        if (apply_origin) {
+                            const float u1 = ow_do[0] - b_z1, u2 = ow_do[0] - b_z2;
+                            float s1, c1, s2, c2;
+                            sincos_k_times_reduced(b_l1i, u1, s1, c1);
+                            sincos_k_times_reduced(b_l2i, u2, s2, c2);
+                            const float m1 = __expf(b_l1r * u1), m2 = __expf(b_l2r * u2);
+                            b_e1r = m1 * c1; b_e1i = m1 * s1;
+                            b_e2r = m2 * c2; b_e2i = m2 * s2;
+                        }
+                    }
+#endif
+                }
+#endif
+
                 float2 csum = make_float2(0.0f, 0.0f);
 
 #if STAGE_C
@@ -2308,7 +2505,127 @@ class beam(logging):
 
                         const float* param_ptr = &s_params[j*11];
                         float real_part, imag_part;
-#if M_BEAMS_COMPILE == 1
+#if OUT_WAVE
+                        {
+                            const float rhx = dx * inv_r;
+                            const float rhy = dy * inv_r;
+                            const float rhz = dz * inv_r;
+                            float cgm[M_BEAMS_COMPILE], sgm[M_BEAMS_COMPILE];
+                            #pragma unroll
+                            for (int m = 0; m < M_BEAMS_COMPILE; ++m) {
+                                float sg = 0.0f, cg = 1.0f;
+                                if (!g_all_zero) {
+                                    float sl, cl;
+                                    sincos_2pi_dot_g_r(g_vecs_in[m*3+0], g_vecs_in[m*3+1], g_vecs_in[m*3+2],
+                                                       ax, ay, az, sl, cl);
+                                    cg = cl * cg_org[m] - sl * sg_org[m];
+                                    sg = sl * cg_org[m] + cl * sg_org[m];
+                                }
+                                cgm[m] = cg; sgm[m] = sg;
+                            }
+                            const float2* amp_j = &s_amp_M[j * M_BEAMS_COMPILE];
+                            const float2 S0 = ow_chan_sum(rhx, rhy, rhz, 0.0f, 0.0f, 0.0f,
+                                                          k_global, g_vecs_in, param_ptr,
+                                                          s_anm[j], s_f0z[j], amp_j, cgm, sgm,
+                                                          remove_forward, Q_cut, ow_qfw2,
+                                                          apply_polarization, p_pol, e_px, e_py, e_pz);
+
+                            // Exit face: shortest path along the pixel
+                            // direction; dl = depth offset from the chunk origin.
+                            int fs = -1;
+                            float ds = 0.0f, dl = 0.0f, Lbest = 3.0e38f;
+                            float bkr = 0.0f, bki = 0.0f, bDr = 1.0f, bDi = 0.0f;
+                            float btr = 1.0f, bti = 0.0f;
+                            #pragma unroll
+                            for (int f = 0; f < OW_NF; ++f) {
+                                if (ow_sg[f] != 0.0f) {
+                                    const float df = -ow_sg[f] * fmaf(ow_nz[f], az,
+                                                     fmaf(ow_ny[f], ay, ow_nx[f] * ax));
+                                    const float dep = ow_do[f] + df;
+                                    const float L = fmaxf(dep, 0.0f) * ow_ig[f];
+                                    if (L < Lbest) {
+                                        Lbest = L; fs = f; ds = dep; dl = df;
+                                        bkr = ow_kr[f]; bki = ow_ki[f];
+                                        bDr = ow_Dr[f]; bDi = ow_Di[f];
+                                        btr = ow_tr[f]; bti = ow_ti[f];
+                                    }
+                                }
+                            }
+
+                            if (fs < 0 && ow_nf > 0) {
+                                // runs parallel to every face pair: never leaves
+                                real_part = 0.0f; imag_part = 0.0f;
+                            }
+#if OW_KOSSEL
+                            else if (b_on != 0.0f && fs == 0) {
+                                // Two-beam outgoing wave: A_0 on the direct
+                                // branch, A_g on the branch through g'.
+                                float e1r, e1i, e2r, e2i;
+                                // origin factor times a small-argument
+                                // correction; a block spanning a Morton jump
+                                // takes the absolute depth instead
+                                if (apply_origin && fabsf(b_l1i * dl) < 3.0f && fabsf(b_l2i * dl) < 3.0f
+                                    && fabsf(b_l1r * dl) < 20.0f && fabsf(b_l2r * dl) < 20.0f) {
+                                    float s1, c1, s2, c2;
+                                    __sincosf(b_l1i * dl, &s1, &c1);
+                                    __sincosf(b_l2i * dl, &s2, &c2);
+                                    const float m1 = __expf(b_l1r * dl), m2 = __expf(b_l2r * dl);
+                                    const float x1r = m1 * c1, x1i = m1 * s1;
+                                    const float x2r = m2 * c2, x2i = m2 * s2;
+                                    e1r = b_e1r * x1r - b_e1i * x1i; e1i = b_e1r * x1i + b_e1i * x1r;
+                                    e2r = b_e2r * x2r - b_e2i * x2i; e2i = b_e2r * x2i + b_e2i * x2r;
+                                } else {
+                                    const float u1 = ds - b_z1, u2 = ds - b_z2;
+                                    float s1, c1, s2, c2;
+                                    sincos_k_times_reduced(b_l1i, u1, s1, c1);
+                                    sincos_k_times_reduced(b_l2i, u2, s2, c2);
+                                    const float m1 = __expf(b_l1r * u1), m2 = __expf(b_l2r * u2);
+                                    e1r = m1 * c1; e1i = m1 * s1;
+                                    e2r = m2 * c2; e2i = m2 * s2;
+                                }
+                                const float A0r = b_a1r*e1r - b_a1i*e1i + b_a2r*e2r - b_a2i*e2i;
+                                const float A0i = b_a1r*e1i + b_a1i*e1r + b_a2r*e2i + b_a2i*e2r;
+                                const float Agr = b_b1r*e1r - b_b1i*e1i + b_b2r*e2r - b_b2i*e2i;
+                                const float Agi = b_b1r*e1i + b_b1i*e1r + b_b2r*e2i + b_b2i*e2r;
+                                float sl, cl;
+                                sincos_2pi_dot_g_r(b_gx, b_gy, b_gz, ax, ay, az, sl, cl);
+                                const float cgp = cl * bcg_o - sl * bsg_o;
+                                const float sgp = sl * bcg_o + cl * bsg_o;
+                                const float tgr = Agr * cgp - Agi * sgp;
+                                const float tgi = Agr * sgp + Agi * cgp;
+                                const float2 S1 = ow_chan_sum(rhx, rhy, rhz,
+                                                              TWOPI_H * b_gx, TWOPI_H * b_gy, TWOPI_H * b_gz,
+                                                              k_global, g_vecs_in, param_ptr,
+                                                              s_anm[j], s_f0z[j], amp_j, cgm, sgm,
+                                                              remove_forward, Q_cut, ow_qfw2,
+                                                              apply_polarization, p_pol, e_px, e_py, e_pz);
+                                real_part = S0.x * A0r - S0.y * A0i + S1.x * tgr - S1.y * tgi;
+                                imag_part = S0.x * A0i + S0.y * A0r + S1.x * tgi + S1.y * tgr;
+                            }
+#endif
+                            else {
+                                float Dr = 1.0f, Di = 0.0f;
+                                if (fs >= 0) {
+                                    float sn, cs, mg;
+                                    if (apply_origin && fabsf(bkr * dl) < 3.0f && fabsf(bki * dl) < 20.0f) {
+                                        __sincosf(bkr * dl, &sn, &cs);
+                                        mg = __expf(-bki * dl);
+                                        const float er = mg * cs, ei = mg * sn;
+                                        Dr = bDr * er - bDi * ei;
+                                        Di = bDr * ei + bDi * er;
+                                    } else {
+                                        sincos_k_times_reduced(bkr, ds, sn, cs);
+                                        mg = __expf(-bki * ds);
+                                        const float er = mg * cs, ei = mg * sn;
+                                        Dr = btr * er - bti * ei;
+                                        Di = btr * ei + bti * er;
+                                    }
+                                }
+                                real_part = S0.x * Dr - S0.y * Di;
+                                imag_part = S0.x * Di + S0.y * Dr;
+                            }
+                        }
+#elif M_BEAMS_COMPILE == 1
                         float f0v = get_f0_from_params(Q_val, param_ptr);
 
                         // Scattering factor, optionally minus the forward amplitude
@@ -2429,7 +2746,7 @@ class beam(logging):
                         val.x = real_part * c_rel - imag_part * s_rel;
                         val.y = real_part * s_rel + imag_part * c_rel;
 
-#if M_BEAMS_COMPILE == 1
+#if M_BEAMS_COMPILE == 1 && !OUT_WAVE
                         if (apply_polarization) {
                             // P = (1-p)(1+cos^2 2th)/2 + p(1-(e.r)^2), r the
                             // unit vector from this atom to the pixel.
@@ -2445,7 +2762,7 @@ class beam(logging):
                             float sc = (P > 0.0f) ? (P * rsqrtf(P)) : 0.0f;
                             val.x *= sc; val.y *= sc;
                         }
-#endif  // M_BEAMS_COMPILE == 1 (multi-beam folds P per channel above)
+#endif  // M_BEAMS_COMPILE == 1 && !OUT_WAVE (multi-beam folds P per channel above)
 
                         // Optional analyser
                         if (apply_analyser) {
@@ -2524,6 +2841,9 @@ class beam(logging):
                 f'-DN_PRO={n_pro}',
                 f'-DPROLOGUE_MODE={pro_mode}',
                 f'-DSTAGE_C={stage_c}',
+                f'-DOUT_WAVE={ow}',
+                f'-DOW_NF={ow_nf_c}',
+                f'-DOW_KOSSEL={ow_k_c}',
                 f'-DPOL_EXPLICIT={pol_explicit}',
                 f'-DPOL_DEG={pol_deg:.9e}f',
                 f'-DPOL_EX={pol_ex:.9e}f',
@@ -3670,8 +3990,691 @@ class beam(logging):
     # _two_sum_fp32 so atoms at sample-scale (~mm) positions still get
     # sub-voxel weights at FP32 precision.
     # -------------------------------------------------------------------------
+    def _sample_face_bounds(self, sample, stage, normals):
+        """(lo, hi) of n . r over all atoms (lab, Angstrom) for each unit normal."""
+        R = np.asarray(stage.rotation, dtype=np.float64)
+        T = np.asarray(stage.translation, dtype=np.float64)
+        N = np.asarray(normals, dtype=np.float64).reshape(-1, 3)
+        lo = np.full(N.shape[0], np.inf)
+        hi = np.full(N.shape[0], -np.inf)
+        for cid in range(1, int(sample.chunk_total or 0) + 1):
+            pos = sample.load_chunk_positions(cid, use_gpu=False)
+            if pos is None or pos.size == 0:
+                continue
+            s = (np.asarray(pos, dtype=np.float64) @ R.T + T) @ N.T
+            lo = np.minimum(lo, s.min(axis=0))
+            hi = np.maximum(hi, s.max(axis=0))
+        return lo, hi
+
+    def _averaged_chi(self, sample, stage, s_min_A, s_max_A, g_list, kernel_radius=0,
+                      periodic=False, occupied=0.9, energy_eV=None, cache=None):
+        """
+        Mean chi_0, chi_g, chi_-g of the averaged crystal over the occupied
+        cells (|chi_0| above ``occupied`` times its maximum) of one full-depth
+        slice on the beam grid, TSC weights in float64 (a float32 accumulator
+        loses ~2 % once a cell holds ~1e6 atoms).
+
+        chi_0 from the atoms per cell and species n_s; chi_g, the occupied-cell
+        mean of the deposited chi_g map, as a sum over atoms,
+            chi_g = -C sum_s f_s(|g|, E) S_s(g) / N_occ,
+            S_s(g) = sum_{j in s} m_j exp(-2 pi i g.r_j),
+        m_j the TSC weight of atom j on the occupied cells; chi_-g with
+        conj(S_s).  n_s and S_s hold for every energy; with ``cache`` (a
+        pass1_cache) they are kept for the sample's thermal state, the stage
+        and the beam grid, S_s per occupied-cell mask and g.  ``energy_eV``:
+        another photon energy (e.g. a fluorescence line) instead of the beam's.
+
+        Returns:
+            (chi0, [(chi_g, chi_-g) per g in g_list])
+        """
+        E_eV = float(self._energy) if energy_eV is None else float(energy_eV)
+        lam_A = (float(self._wavelength) if energy_eV is None
+                 else float(self._hq * self._c / E_eV)) * 1e10
+        r_e_A = 2.81794092e-5
+        C = r_e_A * lam_A ** 2 / (np.pi * float(self._beam_du) * float(self._beam_dv)
+                                  * max(float(s_max_A - s_min_A), 1e-30))
+        db_f0 = self.parse_f0_db_all('f0_WaasKirf.dat')
+        db_f1f2 = self.parse_f1f2_db_all('f1f2_CromerLiberman.dat')
+
+        def _f(el, gmag):
+            p = db_f0.get(el)
+            ss = (0.5 * gmag) ** 2
+            f0 = 0.0 if p is None else p[5] + sum(p[i] * np.exp(-p[6 + i] * ss) for i in range(5))
+            if el not in db_f1f2:
+                an = 0j
+            elif energy_eV is None:
+                an = complex(self.anomalous_term(E_eV, db_f1f2[el]))
+            else:
+                an = self._anomalous_sharp(E_eV, el, db_f1f2[el])
+            return f0 + an
+
+        key = self._chi_state_key(sample, stage, periodic)
+        store = cache.get("averaged_chi") if isinstance(cache, dict) else None
+        if store is None or store["key"] != key:
+            store = {"key": key, "counts": None, "sums": {}}
+            if isinstance(cache, dict):
+                cache["averaged_chi"] = store
+        if store["counts"] is None:
+            store["counts"] = self._species_cell_counts(sample, stage, periodic)
+        labels, n_s = store["counts"]
+        f_0 = np.array([_f(s, 0.0) for s in labels], dtype=np.complex128)
+        c0 = -C * np.tensordot(f_0, n_s, axes=1)
+        a = np.abs(c0)
+        mask = a >= occupied * a.max()
+        chi0 = complex(c0[mask].mean())
+        gs = [np.asarray(g, dtype=np.float64).reshape(3) for g in g_list]
+        if not gs:
+            return chi0, []
+        sums = store["sums"].setdefault((mask.shape, np.packbits(mask).tobytes()), {})
+        gkeys = [tuple(g.tolist()) for g in gs]
+        new = [k for k in dict.fromkeys(gkeys) if k not in sums]
+        if new:
+            sums.update(zip(new, self._masked_lattice_sums(sample, stage, periodic, mask,
+                                                            np.array(new), labels)))
+        n_occ = float(np.count_nonzero(mask))
+        out = []
+        for g, k in zip(gs, gkeys):
+            fg = np.array([_f(s, float(np.linalg.norm(g))) for s in labels], dtype=np.complex128)
+            S = sums[k]
+            out.append((complex(-C * np.sum(fg * S) / n_occ),
+                        complex(-C * np.sum(fg * np.conj(S)) / n_occ)))
+        return chi0, out
+
+    _CHI_STATE_ATTRS = ("enable_temp", "temp_params", "_phonon_cfg", "_thermal_expansion_enabled",
+                        "_thermal_expansion_alpha", "_thermal_expansion_alpha_xyz",
+                        "_thermal_expansion_T_ref", "_temp_mass_amu", "_temp_theta_E_K",
+                        "_temp_theta_D_K")
+
+    def _chi_state_key(self, sample, stage, periodic):
+        """Key of the _averaged_chi store: sample object and thermal model, stage, beam grid."""
+        def _b(v):
+            return np.asarray(v, dtype=np.float64).tobytes()
+        return (id(sample), str(getattr(sample, "directory", "")), int(sample.chunk_total or 0),
+                tuple(repr(getattr(sample, a, None)) for a in self._CHI_STATE_ATTRS),
+                _b(stage.rotation), _b(stage.translation), _b(self._beam_e1), _b(self._beam_e2),
+                float(self._beam_du), float(self._beam_dv), int(self._beam_Ny), int(self._beam_Nz),
+                float(self._beam_uc), float(self._beam_vc), bool(periodic))
+
+    @staticmethod
+    def _tsc_weight(d):
+        """TSC weight of a grid node at distance d (cells)."""
+        w = cp.zeros_like(d)
+        m0 = d <= 0.5
+        w[m0] = 0.75 - d[m0] * d[m0]
+        m1 = (~m0) & (d <= 1.5)
+        t = 1.5 - d[m1]
+        w[m1] = 0.5 * t * t
+        return w
+
+    def _beam_grid_atoms(self, sample, stage, periodic, labels, batch_atoms=2_000_000):
+        """
+        Atoms on the beam grid (one full-depth slice) in batches of
+        ``batch_atoms``: (lab float64 positions (n, 3), species index into
+        ``labels`` (extended in place), TSC tuple (ic, jc, wu, wv) for
+        _tsc_nodes).
+        """
+        du, dv = float(self._beam_du), float(self._beam_dv)
+        R_g = cp.asarray(np.asarray(stage.rotation, dtype=np.float64))
+        T_g = cp.asarray(np.asarray(stage.translation, dtype=np.float64))
+        e1_g = cp.asarray(np.asarray(self._beam_e1, dtype=np.float64))
+        e2_g = cp.asarray(np.asarray(self._beam_e2, dtype=np.float64))
+        uc, vc = float(self._beam_uc), float(self._beam_vc)
+        bs = max(1, int(batch_atoms))
+        for cid in range(1, int(sample.chunk_total or 0) + 1):
+            pos = sample.load_chunk_positions(cid, use_gpu=False)
+            if pos is None or pos.size == 0:
+                continue
+            codes, labs = sample.load_chunk_species(cid, use_gpu=False, codes=True)
+            lut = np.zeros(max(len(labs), 1), dtype=np.int32)
+            for i, s in enumerate(str(v) for v in labs):
+                if s not in labels:
+                    labels.append(s)
+                lut[i] = labels.index(s)
+            code = lut[np.asarray(codes).astype(np.int64)]
+            for a in range(0, int(pos.shape[0]), bs):
+                pos_g = cp.asarray(pos[a:a + bs], dtype=cp.float64) @ R_g.T + T_g
+                iu = (pos_g @ e1_g) / du + uc
+                iv = (pos_g @ e2_g) / dv + vc
+                ic = cp.floor(iu + 0.5).astype(cp.int64)
+                jc = cp.floor(iv + 0.5).astype(cp.int64)
+                wu = [self._tsc_weight(cp.abs(iu - (ic + o))) for o in (-1, 0, 1)]
+                wv = [self._tsc_weight(cp.abs(iv - (jc + o))) for o in (-1, 0, 1)]
+                del iu, iv
+                yield pos_g, cp.asarray(code[a:a + bs]), (ic, jc, wu, wv)
+                del pos_g, ic, jc, wu, wv
+            del pos, codes, code
+            cp.get_default_memory_pool().free_all_blocks()
+
+    @staticmethod
+    def _tsc_nodes(tsc, periodic, NyB, NzB):
+        """The 9 TSC nodes: (flat cell index, weight, in-grid mask or None when periodic); index 0 off the grid."""
+        ic, jc, wu, wv = tsc
+        for di, o in enumerate((-1, 0, 1)):
+            ii = ic + o
+            for dj, p in enumerate((-1, 0, 1)):
+                jj = jc + p
+                fac = wu[di] * wv[dj]
+                if periodic:
+                    yield cp.mod(ii, NyB) * NzB + cp.mod(jj, NzB), fac, None
+                else:
+                    ok = (ii >= 0) & (ii < NyB) & (jj >= 0) & (jj < NzB) & (fac > 0)
+                    yield cp.where(ok, ii * NzB + jj, 0), fac, ok
+
+    def _species_cell_counts(self, sample, stage, periodic, batch_atoms=2_000_000):
+        """Atoms per beam-grid cell and species over the full depth (TSC, float64): (labels, (S, NyB, NzB))."""
+        NyB, NzB = int(self._beam_Ny), int(self._beam_Nz)
+        labels, acc = [], []
+        for pos_g, code, tsc in self._beam_grid_atoms(sample, stage, periodic, labels, batch_atoms):
+            acc += [cp.zeros(NyB * NzB, dtype=cp.float64) for _ in range(len(labels) - len(acc))]
+            sp = [int(s) for s in cp.asnumpy(cp.unique(code))]
+            sel = [(s, None if len(sp) == 1 else cp.nonzero(code == s)[0]) for s in sp]
+            for flat, fac, ok in self._tsc_nodes(tsc, periodic, NyB, NzB):
+                for s, ix in sel:
+                    f_, w_, k_ = (flat, fac, ok) if ix is None else (
+                        flat[ix], fac[ix], None if ok is None else ok[ix])
+                    if k_ is not None:
+                        f_, w_ = f_[k_], w_[k_]
+                    cupyx.scatter_add(acc[s], f_, w_)
+            del pos_g, code, tsc, sel
+        counts = (np.stack([cp.asnumpy(a).reshape(NyB, NzB) for a in acc]) if acc
+                  else np.zeros((0, NyB, NzB)))
+        return labels, counts
+
+    _PHASE_CS_SRC = ("double sv, cv; sincos(6.283185307179586 * (x * gx + y * gy + z * gz), &sv, &cv); "
+                     "c = cv; s = sv;")
+    _phase_cs = None
+
+    @classmethod
+    def _phase_cs_kernel(cls):
+        """cos and sin of 2 pi g.r, float64, broadcast over (atoms, 1) x (1, g)."""
+        if cls._phase_cs is None:
+            cls._phase_cs = cp.ElementwiseKernel(
+                "float64 x, float64 y, float64 z, float64 gx, float64 gy, float64 gz",
+                "float64 c, float64 s", cls._PHASE_CS_SRC, "mosaic_phase_cs")
+        return cls._phase_cs
+
+    def _masked_lattice_sums(self, sample, stage, periodic, mask, g_arr, labels,
+                             batch_atoms=2_000_000, block_bytes=2 ** 28):
+        """
+        S_s(g) = sum_{j in s} m_j exp(-2 pi i g.r_j) per species of ``labels``
+        and g (rows of g_arr, 1/A lab, no 2 pi), m_j the TSC weight of atom j
+        on the cells of ``mask`` (NyB, NzB): (Ng, S) complex128.  cos / sin
+        blocks of at most ``block_bytes``.
+        """
+        NyB, NzB = int(self._beam_Ny), int(self._beam_Nz)
+        G = cp.asarray(np.asarray(g_arr, dtype=np.float64).reshape(-1, 3))
+        Ng = int(G.shape[0])
+        maskf = cp.asarray(np.asarray(mask, dtype=np.float64).reshape(-1))
+        acc = cp.zeros((Ng, len(labels)), dtype=cp.complex128)
+        kern = self._phase_cs_kernel()
+        labs = list(labels)
+        for pos_g, code, tsc in self._beam_grid_atoms(sample, stage, periodic, labs, batch_atoms):
+            if len(labs) != len(labels):
+                raise ValueError(f"species {labs[len(labels):]} missing from the cell counts")
+            m = cp.zeros(int(pos_g.shape[0]), dtype=cp.float64)
+            for flat, fac, ok in self._tsc_nodes(tsc, periodic, NyB, NzB):
+                v = fac * maskf[flat]
+                m += v if ok is None else cp.where(ok, v, 0.0)
+            keep = cp.nonzero(m)[0]
+            if int(keep.size) < int(m.size):
+                pos_g, code, m = pos_g[keep], code[keep], m[keep]
+            n = int(m.size)
+            if n == 0:
+                continue
+            sp = [int(s) for s in cp.asnumpy(cp.unique(code))]
+            W = m[None, :] if len(sp) == 1 else cp.stack([cp.where(code == s, m, 0.0) for s in sp])
+            x, y, z = (cp.ascontiguousarray(pos_g[:, i])[:, None] for i in range(3))
+            kb = max(1, min(Ng, int(block_bytes) // (16 * n)))
+            for b0 in range(0, Ng, kb):
+                Gb = G[b0:b0 + kb]
+                c, s = kern(x, y, z, Gb[None, :, 0], Gb[None, :, 1], Gb[None, :, 2])
+                re, im = W @ c, W @ s
+                for i, si in enumerate(sp):
+                    acc[b0:b0 + kb, si] += re[i] - 1j * im[i]
+                del c, s, re, im
+            del pos_g, code, tsc, m, keep, W, x, y, z
+        return cp.asnumpy(acc)
+
+    def _deposit_cells_gpu(self, sample, stage, edges_A, periodic, weights):
+        """
+        TSC deposition of per-atom weights on the beam grid, per slice.
+
+        Args:
+            weights: callable (pos_lab (N, 3) float64 cupy, codes (N,) int32
+                cupy, labels (list[str])) -> dict name -> (N,) cupy array
+                (real or complex).
+
+        Returns:
+            dict name -> (n_slices, NyB, NzB) complex128 or float64 NumPy array.
+        """
+        import cupyx
+        nS = int(len(edges_A) - 1)
+        du, dv = float(self._beam_du), float(self._beam_dv)
+        NyB, NzB = int(self._beam_Ny), int(self._beam_Nz)
+        R_g = cp.asarray(np.asarray(stage.rotation, dtype=np.float64))
+        T_g = cp.asarray(np.asarray(stage.translation, dtype=np.float64))
+        k_hat = np.asarray(self._direction, dtype=np.float64)
+        kh_g = cp.asarray(k_hat / np.linalg.norm(k_hat))
+        e1_g = cp.asarray(np.asarray(self._beam_e1, dtype=np.float64))
+        e2_g = cp.asarray(np.asarray(self._beam_e2, dtype=np.float64))
+        edges_g = cp.asarray(np.asarray(edges_A, dtype=np.float64))
+        uc, vc = float(self._beam_uc), float(self._beam_vc)
+        acc = {}
+        _tsc_w = self._tsc_weight
+
+        for cid in range(1, int(sample.chunk_total or 0) + 1):
+            spc = np.asarray(sample.load_chunk_species(cid, use_gpu=False))
+            pos = sample.load_chunk_positions(cid, use_gpu=False)
+            if pos is None or pos.size == 0:
+                continue
+            pos_g = cp.asarray(pos, dtype=cp.float64) @ R_g.T + T_g
+            iu = (pos_g @ e1_g) / du + uc
+            iv = (pos_g @ e2_g) / dv + vc
+            k_idx = cp.clip(cp.searchsorted(edges_g, pos_g @ kh_g, side="right") - 1,
+                            0, nS - 1).astype(cp.int64)
+            labels, codes = np.unique(spc.astype(str), return_inverse=True)
+            wts = weights(pos_g, cp.asarray(codes.astype(np.int32)), [str(s) for s in labels])
+            ic = cp.floor(iu + 0.5).astype(cp.int64)
+            jc = cp.floor(iv + 0.5).astype(cp.int64)
+            wu = [_tsc_w(cp.abs(iu - (ic + o))) for o in (-1, 0, 1)]
+            wv = [_tsc_w(cp.abs(iv - (jc + o))) for o in (-1, 0, 1)]
+            def _parts():
+                # one real part at a time, each weight dropped once split
+                for nm in list(wts.keys()):
+                    wc = wts.pop(nm)
+                    if cp.iscomplexobj(wc):
+                        yield nm + "\x00re", cp.ascontiguousarray(wc.real)
+                        yield nm + "\x00im", cp.ascontiguousarray(wc.imag)
+                    else:
+                        yield nm, wc.astype(cp.float64)
+                    del wc
+
+            for name, w in _parts():
+                if name not in acc:
+                    acc[name] = cp.zeros((nS * NyB * NzB,), dtype=cp.float64)
+                out = acc[name]
+                for di, dxo in enumerate((-1, 0, 1)):
+                    ii = ic + dxo
+                    for dj, dyo in enumerate((-1, 0, 1)):
+                        jj = jc + dyo
+                        fac = wu[di] * wv[dj]
+                        if periodic:
+                            flat = (k_idx * NyB + cp.mod(ii, NyB)) * NzB + cp.mod(jj, NzB)
+                            cupyx.scatter_add(out, flat, w * fac)
+                        else:
+                            ok = (ii >= 0) & (ii < NyB) & (jj >= 0) & (jj < NzB) & (fac > 0)
+                            flat = ((k_idx * NyB + ii) * NzB + jj)[ok]
+                            cupyx.scatter_add(out, flat, (w * fac)[ok])
+                del w
+            del pos_g, iu, iv, k_idx, ic, jc, wu, wv, wts
+            cp.get_default_memory_pool().free_all_blocks()
+        res = {}
+        for name, a in acc.items():
+            a = cp.asnumpy(a).reshape(nS, NyB, NzB)
+            if name.endswith("\x00re"):
+                base = name[:-3]
+                res[base] = res.get(base, 0) + a
+            elif name.endswith("\x00im"):
+                base = name[:-3]
+                res[base] = res.get(base, 0) + 1j * a
+            else:
+                res[name] = a
+        return res
+
+    def _diffuse_absorption_maps(self, sample, stage, edges_A, beam_info, periodic, spec,
+                                 polarization=False):
+        """
+        Absorption of the coherent beams by their own first-order diffuse
+        scattering (optical potential of the sub-grid disorder).
+
+        Per cell, the atoms' deviation from the cell average scatters a power
+        fraction mu dz out of every coherent beam,
+            mu = n r_e^2 int dOmega P [<|f(Q)|^2> - |<f(Q)>|^2 exp(-Q^2 s^2)],
+        the total cross-section of uncorrelated composition and Gaussian
+        displacement disorder (s^2 per component; correlations move the
+        diffuse intensity in Q but leave its integral over a Brillouin zone
+        unchanged).  <.> are cell averages over species concentrations; s^2
+        follows from the static Debye-Waller factor of a reference
+        reflection, |sum_j exp(-2 pi i g.r_j)| / N = exp(-2 pi^2 |g|^2 s^2),
+        so it holds the sub-grid displacements only (the cell-average
+        displacement is a phase of the maps).  P = 1, or the azimuthal mean
+        (1 + cos^2 2theta) / 2 with polarization.
+
+        Args:
+            spec: float (uniform mu, 1/A), "auto", or dict with g_ref (1/A,
+                lab, no 2 pi; default beam 1), sigma2 (A^2, overrides the
+                estimate), n_min (fraction of the fullest cell below which
+                mu = 0, default 0.2).
+
+        Returns:
+            (list of n_slices (NyB, NzB) float32 mu maps in 1/A, info dict)
+        """
+        nS = int(len(edges_A) - 1)
+        NyB, NzB = int(self._beam_Ny), int(self._beam_Nz)
+        if isinstance(spec, (int, float)) and not isinstance(spec, bool):
+            mu = float(spec)
+            return ([np.full((NyB, NzB), mu, dtype=np.float32) for _ in range(nS)],
+                    {"mode": "uniform", "mu_mean_perA": mu})
+        spec = dict(spec) if isinstance(spec, dict) else {}
+        s2_fix = spec.get("sigma2", None)
+        g_ref = spec.get("g_ref", None)
+        if g_ref is None and s2_fix is None:
+            if len(beam_info) < 2:
+                raise ValueError("diffuse_absorption='auto' with M = 1 needs g_ref or sigma2")
+            g_ref = beam_info[1]["G"]
+        g_g = None if g_ref is None else cp.asarray(np.asarray(g_ref, dtype=np.float64))
+
+        def _w(pos_g, codes, labels):
+            out = {"n": cp.ones(pos_g.shape[0], dtype=cp.float64)}
+            if g_g is not None:
+                out["ph"] = cp.exp(-2j * np.pi * (pos_g @ g_g))
+            for i, lab in enumerate(labels):
+                out["n_" + lab] = (codes == i).astype(cp.float64)
+            return out
+
+        dep = self._deposit_cells_gpu(sample, stage, edges_A, periodic, _w)
+        N = dep["n"]
+        labels = sorted(k[2:] for k in dep if k.startswith("n_"))
+        conc = np.stack([dep["n_" + s] for s in labels]) / np.maximum(N, 1e-30)[None]
+        if g_g is not None:
+            g_ref = np.asarray(g_ref, dtype=np.float64)
+            E = np.abs(dep["ph"]) / np.maximum(N, 1e-30)
+            s2 = -np.log(np.clip(E, 1e-6, 1.0)) / (2.0 * np.pi ** 2 * float(g_ref @ g_ref))
+        else:
+            E = np.ones_like(N)
+            s2 = np.zeros_like(N)
+        if s2_fix is not None:
+            s2 = np.full_like(N, float(s2_fix))
+
+        # angular integrals on a 2theta grid
+        lam_A = float(self._wavelength) * 1e10
+        k = 2.0 * np.pi / lam_A
+        tt = np.linspace(0.0, np.pi, 1441)
+        Q = 2.0 * k * np.sin(0.5 * tt)
+        wq = 2.0 * np.pi * np.sin(tt) * np.gradient(tt)
+        if polarization:
+            wq = wq * 0.5 * (1.0 + np.cos(tt) ** 2)
+        db_f0 = self.parse_f0_db_all('f0_WaasKirf.dat')
+        db_f1f2 = self.parse_f1f2_db_all('f1f2_CromerLiberman.dat')
+        F = []
+        for s in labels:
+            p = db_f0[s]
+            ss = (Q / (4.0 * np.pi)) ** 2
+            f0 = p[5] + sum(p[i] * np.exp(-p[6 + i] * ss) for i in range(5))
+            an = complex(self.anomalous_term(self._energy, db_f1f2[s])) if s in db_f1f2 else 0j
+            F.append(f0 + an)
+        F = np.asarray(F)
+        A = np.array([np.sum(wq * np.abs(f) ** 2) for f in F])
+        s2_grid = np.linspace(0.0, 1.0, 401)
+        damp = np.exp(-np.outer(s2_grid, Q * Q))                        # (n_s2, nQ)
+        B = np.real(np.einsum("sq,tq,iq,q->sti", F, F.conj(), damp, wq))  # (S, S, n_s2)
+        s2c = np.clip(s2, 0.0, s2_grid[-1])
+        Bc = np.empty((len(labels), len(labels)) + s2.shape)
+        for a_ in range(len(labels)):
+            for b_ in range(len(labels)):
+                Bc[a_, b_] = np.interp(s2c, s2_grid, B[a_, b_])
+        J = np.einsum("s...,s->...", conc, A) - np.einsum("s...,t...,st...->...", conc, conc, Bc)
+        dz = np.diff(np.asarray(edges_A, dtype=np.float64))
+        vol = float(self._beam_du) * float(self._beam_dv) * dz[:, None, None]
+        n_dens = N / vol
+        r_e_A = 2.81794092e-5
+        mu = n_dens * r_e_A ** 2 * np.maximum(J, 0.0)
+        n_min = float(spec.get("n_min", 0.2))
+        mu = np.where(N >= n_min * N.max(), mu, 0.0)
+        occ = N >= n_min * N.max()
+        info = {"mode": "auto", "g_ref": g_ref, "labels": labels,
+                "sigma2_mean_A2": float(np.mean(s2[occ])) if occ.any() else 0.0,
+                "E_ref_mean": float(np.mean(E[occ])) if occ.any() else 1.0,
+                "mu_mean_perA": float(np.mean(mu[occ])) if occ.any() else 0.0,
+                "J_mean": float(np.mean(J[occ])) if occ.any() else 0.0,
+                "n_mean_perA3": float(np.mean(n_dens[occ])) if occ.any() else 0.0,
+                "mu_maps": mu.astype(np.float32)}
+        return [mu[i].astype(np.float32) for i in range(nS)], info
+
+    def _outgoing_wave_tables(self, sample, stage, detector, beam_info, periodic,
+                              s_min_A, s_max_A, kernel_radius, spec, chi_cache=None):
+        """
+        Launch tables of the outgoing distorted wave (OUT_WAVE kernel).
+
+        The averaged crystal is a uniform medium chi_0 bounded by up to three
+        pairs of parallel planes lo_f <= n_f . r <= hi_f (lab).  An atom's
+        emission towards pixel p leaves through the face pair with the
+        shortest path along the pixel direction r_p and is weighted by
+            D = t exp(i kappa d),  kappa = k (sqrt(gamma^2 + chi_0) - gamma),
+            t = 2 gamma / (gamma + sqrt(gamma^2 + chi_0)),
+        d the depth below that exit plane and gamma = |n . r_p|: refraction
+        and absorption on the way out, and the surface transmission.
+        Channels whose carrier lies within the forward band of the pixel
+        direction are skipped, since the outgoing wave carries their
+        averaged-crystal content (exact for the coherent beams: the forward
+        channel is the exit-side integrating factor of the diffracted wave).
+
+        Kossel branch (face pair 0): the reversed wave -k r_p entering the
+        exit face is the two-beam Takagi-Taupin wave
+            A_0(d) e^{i K_0.r} + A_g(d) e^{i (K_0 + 2 pi g').r},  K_0 = -k r_p,
+        Laue or Bragg case by the sign of (K_0 + 2 pi g').nu, nu the inward
+        normal.  The atom radiates through both terms, the second with
+        momentum transfer |k r_p - 2 pi g' - k_m|.  Pixels inside a beam's
+        forward band get no branch (the multislice already re-diffracts the
+        averaged crystal there).
+
+        Args:
+            spec (dict): faces ("auto" or list of (normal, lo_A, hi_A)),
+                chi0 (complex or None: deposited mean), fresnel (bool,
+                default True), forward_band (rad/A or None: pi / min pitch),
+                kossel (list of g' in 1/A, lab, no 2 pi), kossel_window
+                (Darwin half-widths, None = every pixel), far_field_centre
+                (lab A or None: middle of the sample), energy_eV (photon
+                energy of the outgoing wave, default the beam's), chi_g (list
+                of (chi_g, chi_-g) per g', default deposited), pol ("sigma",
+                default, or "pi": coupling times cos 2theta), kossel_ranks
+                (int, default 1: the valid branch nearest each direction in
+                Darwin half-widths; n > 1: the n nearest, ascending).
+            chi_cache (dict or None): pass1_cache for the _averaged_chi store.
+
+        Returns:
+            dict: nf, face (3, 3) float32, pixf (Npix, 3, 7) float32,
+            qfw2 (1/m^2), pixb (Npix, 18) float32 (nearest branch),
+            pixb_ranks ((n, Npix, 18) float32 or None) and ``info``.
+        """
+        spec = dict(spec or {})
+        e_ow = spec.get("energy_eV", None)
+        lam_A = (float(self._wavelength) if e_ow is None
+                 else float(self._hq * self._c / float(e_ow))) * 1e10
+        k = 2.0 * np.pi / lam_A
+        k_hat = np.asarray(self._direction, dtype=np.float64)
+        k_hat = k_hat / np.linalg.norm(k_hat)
+
+        faces = spec.get("faces", "auto")
+        if isinstance(faces, str):
+            if periodic:
+                faces = [(k_hat, float(s_min_A), float(s_max_A))]
+            else:
+                R = np.asarray(stage.rotation, dtype=np.float64)
+                normals = [R[:, i] / np.linalg.norm(R[:, i]) for i in range(3)]
+                lo, hi = self._sample_face_bounds(sample, stage, normals)
+                faces = [(normals[i], float(lo[i]), float(hi[i])) for i in range(3)]
+        faces = [(np.asarray(n, np.float64) / np.linalg.norm(n), float(lo), float(hi))
+                 for (n, lo, hi) in faces][:3]
+        nf = len(faces)
+
+        kossel = [np.asarray(g, dtype=np.float64) for g in (spec.get("kossel") or [])]
+        chi0_in = spec.get("chi0", None)
+        chig_in = spec.get("chi_g", None)
+        if chi0_in is not None and (not kossel or chig_in is not None):
+            chi0_dep, chig_list = None, (list(chig_in) if kossel else [])
+        else:
+            chi0_dep, chig_list = self._averaged_chi(
+                sample, stage, s_min_A, s_max_A, kossel, kernel_radius, periodic,
+                energy_eV=e_ow, cache=chi_cache)
+            if chig_in is not None:
+                chig_list = list(chig_in)
+        pol_pi = str(spec.get("pol", "sigma")).lower() == "pi"
+        chi0 = complex(chi0_in) if chi0_in is not None else chi0_dep + complex(spec.get("chi0_add", 0.0))
+        fresnel = bool(spec.get("fresnel", True))
+
+        mp = np.asarray(detector.pixel_coordinates, dtype=np.float64)
+        centre = spec.get("far_field_centre", None)
+        if centre is None:
+            centre = k_hat * 0.5 * (s_min_A + s_max_A)
+        rel = mp - np.asarray(centre, dtype=np.float64)[:, None]
+        rp = rel / np.linalg.norm(rel, axis=0, keepdims=True)
+        npix = rp.shape[1]
+
+        face_arr = np.zeros((3, 3), dtype=np.float32)
+        pixf = np.zeros((npix, 3, 7), dtype=np.float32)
+        pixf[:, :, 5] = 1.0
+        t_face0 = np.ones(npix, dtype=np.complex128)
+        for f, (n, lo, hi) in enumerate(faces):
+            face_arr[f] = n
+            d = n @ rp
+            sg = np.where(np.abs(d) > 1e-9, np.sign(d), 0.0)
+            gam = np.abs(d)
+            q = np.sqrt(gam * gam + chi0 + 0j)
+            kap = k * (q - gam) * 1e10
+            t = (2.0 * gam / (gam + q)) if fresnel else np.ones(npix, np.complex128)
+            t = np.where(sg != 0.0, t, 1.0)
+            if f == 0:
+                t_face0 = t
+            pixf[:, f, 0] = sg
+            pixf[:, f, 1] = np.where(d > 0, hi, lo) * 1e-10
+            pixf[:, f, 2] = np.where(sg != 0.0, 1.0 / np.maximum(gam, 1e-30), 0.0)
+            pixf[:, f, 3] = kap.real
+            pixf[:, f, 4] = kap.imag
+            pixf[:, f, 5] = t.real
+            pixf[:, f, 6] = t.imag
+
+        du, dv = float(self._beam_du), float(self._beam_dv)
+        qfw = spec.get("forward_band", None)
+        if qfw is None:
+            qfw = np.pi / max(min(du, dv), 1e-12)
+        qfw = float(qfw)
+
+        pixb = np.zeros((npix, 18), dtype=np.float32)
+        pixb_r = None
+        n_rank = max(1, int(spec.get("kossel_ranks", 1) or 1))
+        info = {"chi0": chi0, "chi0_deposited": chi0_dep, "faces": faces,
+                "forward_band_perA": qfw, "kossel": [], "n_branch": 0}
+        if kossel and nf > 0:
+            # pixels inside a beam's forward band keep the direct wave only
+            out_band = np.ones(npix, dtype=bool)
+            for bd in beam_info:
+                km = np.asarray(bd["k_vec"], dtype=np.float64)
+                out_band &= np.linalg.norm(k * rp - km[:, None], axis=0) > qfw
+            n0, lo0, hi0 = faces[0]
+            sg0 = np.sign(n0 @ rp)
+            nu = -sg0[None, :] * n0[:, None]                     # inward normal
+            g0 = np.abs(n0 @ rp)
+            Tth = (hi0 - lo0)
+            best_w = np.full(npix, np.inf)
+            # within ~3 critical angles of the face the two-beam TT branch needs
+            # the specular (grazing-incidence) boundary conditions: exit wave only
+            gmin = max(1e-3, 3.0 * float(np.sqrt(abs(chi0))))
+            info["kossel_gamma_min"] = gmin
+            win = spec.get("kossel_window", None)
+
+            def geometry(g, cg, cmg, sel):
+                """K_g, gamma_h, alpha, distance in Darwin half-widths and validity on directions sel."""
+                Kg = -k * rp[:, sel] + 2.0 * np.pi * g[:, None]
+                gg = np.sum(Kg * nu[:, sel], axis=0) / k
+                alpha = 1.0 - np.sum(Kg * Kg, axis=0) / (k * k)
+                half = 2.0 * np.sqrt(abs(cg * cmg)) * np.sqrt(np.abs(gg) / np.maximum(g0[sel], 1e-12))
+                w = np.abs(alpha) / np.maximum(half, 1e-30)
+                # the diffracted wave must propagate well inside the crystal:
+                # gg^2 >> |chi_0 + alpha| (else evanescent, grazing-incidence regime)
+                ok = (out_band[sel] & (sg0[sel] != 0) & (np.abs(gg) > gmin) & (g0[sel] > gmin)
+                      & (gg * gg > 9.0 * (abs(chi0) + np.abs(alpha))))
+                if win is not None:
+                    ok &= w < float(win)
+                return Kg, gg, alpha, w, ok
+
+            def record(g, cg, cmg, idx, Kg, ggi, al):
+                """Branch rows on directions idx (Kg, gamma_h, alpha taken on idx)."""
+                # diagonal: exact uncoupled refraction k (sqrt(gamma^2 + c) - gamma)
+                # (k c / 2 gamma to first order), so that off the Bragg condition
+                # the branch reduces to the exit wave also towards grazing
+                gi = g0[idx]
+                a00 = 1j * k * (np.sqrt(gi * gi + chi0 + 0j) - gi)
+                a01 = 1j * k * cmg / (2.0 * gi)
+                a10 = 1j * k * cg / (2.0 * ggi)
+                if pol_pi:
+                    c2t = (-k * np.sum(rp[:, idx] * Kg, axis=0)
+                           / (k * np.linalg.norm(Kg, axis=0)))
+                    a01 = a01 * c2t
+                    a10 = a10 * c2t
+                a11 = 1j * k * (np.sign(ggi) * np.sqrt(ggi * ggi + chi0 + al + 0j) - ggi)
+                hm = 0.5 * (a00 + a11)
+                disc = np.sqrt(0.25 * (a00 - a11) ** 2 + a01 * a10 + 0j)
+                l1, l2 = hm + disc, hm - disc
+                z1 = np.where(l1.real > 0, Tth, 0.0)
+                z2 = np.where(l2.real > 0, Tth, 0.0)
+                v10, v11 = a01, l1 - a00
+                v20, v21 = a01, l2 - a00
+                bragg = ggi < 0
+                E1 = np.exp(-l1 * z1)
+                E2 = np.exp(-l2 * z2)
+                F1 = np.where(bragg, np.exp(l1 * (Tth - z1)), E1)
+                F2 = np.where(bragg, np.exp(l2 * (Tth - z2)), E2)
+                M00, M01 = v10 * E1, v20 * E2
+                M10, M11 = v11 * F1, v21 * F2
+                det = M00 * M11 - M01 * M10
+                t0 = t_face0[idx]
+                c1 = t0 * M11 / det
+                c2 = -t0 * M10 / det
+                rec = np.zeros((idx.size, 18), dtype=np.float64)
+                rec[:, 0] = 1.0
+                rec[:, 1:4] = (g * 1e10)[None, :]
+                rec[:, 4], rec[:, 5] = (l1 * 1e10).real, (l1 * 1e10).imag
+                rec[:, 6], rec[:, 7] = (l2 * 1e10).real, (l2 * 1e10).imag
+                rec[:, 8], rec[:, 9] = z1 * 1e-10, z2 * 1e-10
+                for col, val in ((10, c1 * v10), (12, c2 * v20), (14, c1 * v11), (16, c2 * v21)):
+                    rec[:, col], rec[:, col + 1] = val.real, val.imag
+                return rec
+
+            if n_rank > 1:
+                # the n_rank valid branches nearest each direction, ascending
+                bw = np.full((n_rank, npix), np.inf)
+                bi = np.full((n_rank, npix), -1, dtype=np.int64)
+            for j, (g, (cg, cmg)) in enumerate(zip(kossel, chig_list)):
+                info["kossel"].append({"g": g, "chi_g": cg, "chi_mg": cmg})
+                if abs(cmg) < 1e-30 or abs(cg) < 1e-30:
+                    continue
+                Kg, gg, alpha, w, ok = geometry(g, cg, cmg, slice(None))
+                if n_rank > 1:
+                    cw, ci = np.where(ok, w, np.inf), np.full(npix, j, dtype=np.int64)
+                    for r in range(n_rank):
+                        sw = cw < bw[r]
+                        bw[r], cw = np.where(sw, cw, bw[r]), np.where(sw, bw[r], cw)
+                        bi[r], ci = np.where(sw, ci, bi[r]), np.where(sw, bi[r], ci)
+                    continue
+                ok &= w < best_w
+                if not ok.any():
+                    continue
+                idx = np.nonzero(ok)[0]
+                best_w[idx] = w[idx]
+                pixb[idx] = record(g, cg, cmg, idx, Kg[:, idx], gg[idx], alpha[idx]).astype(np.float32)
+            if n_rank > 1:
+                pixb_r = np.zeros((n_rank, npix, 18), dtype=np.float32)
+                for j, (g, (cg, cmg)) in enumerate(zip(kossel, chig_list)):
+                    hit = bi == j
+                    sel = np.nonzero(hit.any(axis=0))[0]
+                    if sel.size == 0:
+                        continue
+                    Kg, gg, alpha, _, _ = geometry(g, cg, cmg, sel)
+                    rec = record(g, cg, cmg, sel, Kg, gg, alpha).astype(np.float32)
+                    for r in range(n_rank):
+                        m = hit[r, sel]
+                        pixb_r[r, sel[m]] = rec[m]
+                pixb = pixb_r[0]
+            info["n_branch"] = int(np.count_nonzero(pixb[:, 0]))
+        info["pixf"] = pixf
+        info["pixb"] = pixb
+        info["r_pix"] = rp
+        return {"nf": nf, "face": face_arr, "pixf": pixf,
+                "qfw2": float((qfw * 1e10) ** 2), "pixb": pixb, "pixb_ranks": pixb_r, "info": info}
+
     def _build_atom_table_for_multislice(self, sample, stage, edges_A, n_final,
-                                         only_chunks=None):
+                                         only_chunks=None, keep_order=False):
         """
         Build per-chunk FP32-robust atom tables for the multislice + LS pipeline.
 
@@ -3692,6 +4695,8 @@ class beam(logging):
             n_final: Number of slices.
             only_chunks: optional iterable of chunk ids to build (default:
                 all).  The streaming LS pass calls this one chunk at a time.
+            keep_order: also return ``order``, the indices of the table's atoms
+                in the chunk as loaded.
 
         Returns:
             dict mapping ``cid`` (int chunk id, 1-indexed) to a per-chunk
@@ -3825,6 +4830,8 @@ class beam(logging):
                 "slice_starts": chunk_slice_starts,
                 "N_total": N_chunk,
             }
+            if keep_order:
+                per_chunk[cid]["order"] = sort_idx
             chunk_ids.append(cid)
             N_total_all += N_chunk
 
@@ -4054,6 +5061,1453 @@ class beam(logging):
             del E_prev, E_new
         return amps
 
+    def _extend_beam_set(self, sample, stage, beam_info, s_min_A, s_max_A, periodic,
+                         kernel_radius, spec):
+        """
+        Add the reflections of strongly scattering regions to the beam set.
+
+        Candidates are ``spec['g_vectors']`` (1/A, lab, no 2 pi) and the most
+        excited reflections of ``spec['crystals']`` (Crystal objects for the
+        orientations present, e.g. twins or precipitates; _auto_select_beams).
+        For each, the chi_g map is deposited over ``n_probe`` slices and the
+        first-order amplitude of the g beam accumulated along every column of
+        the beam grid,
+            a_g = (k / 2 gamma_g) |sum_k chi_g,k exp(-i dc_g z_k) dz_k|,
+        the Born parameter (pi t / Lambda_g for a region of thickness t at the
+        Bragg condition).  Candidates with max a_g above ``threshold`` are
+        added, strongest first, up to ``max_add``; the rest are reported.
+
+        Args:
+            spec (dict): g_vectors, crystals, n_candidates (4), n_probe (64),
+                threshold (0.3), max_add (2), mode ("add" or "warn").
+
+        Returns:
+            (beam_info, info): info["candidates"] lists hkl, G, born, added;
+            info["max_born_excluded"] is the validity measure of the result.
+        """
+        spec = dict(spec) if isinstance(spec, dict) else {}
+        lam_A = float(self._wavelength) * 1e10
+        kA = 2.0 * np.pi / lam_A
+        k_hat = np.asarray(self._direction, dtype=np.float64)
+        k_hat = k_hat / np.linalg.norm(k_hat)
+        k0 = kA * k_hat
+        cands = []
+        for g in (spec.get("g_vectors") or []):
+            cands += self._beams_from_g_vectors([g], k0, kA)[1:]
+        for cr in (spec.get("crystals") or []):
+            cands += self._auto_select_beams(cr, stage, M_max=1 + int(spec.get("n_candidates", 4)))[1:]
+        seen = [np.asarray(b["G"], dtype=np.float64) for b in beam_info]
+        uniq = []
+        for c in cands:
+            G = np.asarray(c["G"], dtype=np.float64)
+            if any(np.linalg.norm(G - h) < 1e-6 for h in seen):
+                continue
+            seen.append(G)
+            uniq.append(c)
+        n_probe = int(spec.get("n_probe", 64))
+        edges = np.linspace(s_min_A, s_max_A, n_probe + 1)
+        z0, z1 = edges[:-1] - s_min_A, edges[1:] - s_min_A
+        fwd = {"G": np.zeros(3, dtype=np.float64)}
+        scored = []
+        for c in uniq:
+            maps = self._build_structure_factor_maps_gpu(
+                sample, stage, edges, [fwd, c], kernel_radius, born_convention=True, periodic=periodic)
+            chi_g = -np.stack([np.asarray(m, dtype=np.complex128) for m in maps[(1, 0)]])
+            kv = np.asarray(c["k_vec"], dtype=np.float64)
+            k_ax = float(kv @ k_hat)
+            kt2 = float(kv @ kv) - k_ax * k_ax
+            # excitation-error phase rate along the column (Laue: forward
+            # root; Bragg case, k_ax < 0: backward root)
+            kn = float(np.sqrt(max(kA * kA - kt2, 0.0)))
+            dc_rate = (kn - k_ax) if k_ax >= 0.0 else (-kn - k_ax)
+            gam = max(abs(k_ax) / kA, 0.05)
+            # exact slice integral of exp(-i dc z) for chi constant in a slice
+            if abs(dc_rate) * float(np.max(z1 - z0)) > 1e-6:
+                w = (np.exp(-1j * dc_rate * z0) - np.exp(-1j * dc_rate * z1)) / (1j * dc_rate)
+            else:
+                w = (z1 - z0).astype(np.complex128)
+            col = np.tensordot(w, chi_g, axes=(0, 0))
+            born = float(np.abs(col).max() * kA / (2.0 * gam))
+            scored.append((born, c))
+        scored.sort(key=lambda t: -t[0])
+        thr = float(spec.get("threshold", 0.3))
+        max_add = int(spec.get("max_add", 2))
+        mode = str(spec.get("mode", "add")).lower()
+        out = list(beam_info)
+        info = {"candidates": [], "threshold": thr}
+        n_added = 0
+        for born, c in scored:
+            add = (born >= thr) and mode == "add" and n_added < max_add
+            if add:
+                out.append(dict(c))
+                n_added += 1
+            elif born >= thr:
+                warnings.warn(f"[atomic_scattering_dynamical] reflection {c.get('hkl')} has Born "
+                              f"parameter {born:.2f} >= {thr} but is not in the beam set; its "
+                              f"first-order treatment is not valid")
+            info["candidates"].append({"hkl": c.get("hkl"), "G": np.asarray(c["G"], dtype=np.float64),
+                                       "born": born, "added": add})
+        excl = [ci["born"] for ci in info["candidates"] if not ci["added"]]
+        info["max_born_excluded"] = float(max(excl)) if excl else 0.0
+        for bd in out:
+            kv = np.asarray(bd["k_vec"], dtype=np.float64)
+            kn = float(np.linalg.norm(kv))
+            bd["cos_theta"] = float(np.clip(np.dot(kv / kn, k_hat), -1.0, 1.0)) if kn > 0 else 1.0
+        return out, info
+
+    @staticmethod
+    def release_pass1_cache(cache):
+        """Free a filled pass1_cache, including an on-disk envelope store."""
+        if not isinstance(cache, dict):
+            return
+        path = cache.get("env_path")
+        cache.pop("env_store", None)
+        cache.clear()
+        if path:
+            import gc
+            gc.collect()
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def atomic_scattering_dynamical_thermal(self, sample, detector, stage, n_snapshots=8,
+                                            seeds=None, pass1="average", tds_absorption=False,
+                                            snapshot_callback=None, **kwargs):
+        """
+        Frozen-phonon average of the dynamical scattering.
+
+        The sample's thermal model (set_temperature_phonon, _einstein,
+        _debye or 'gaussian') displaces the atoms on load, one realisation
+        per snapshot seed.  pass1="average": the maps and the multislice run
+        once on the static positions with the Debye-Waller factor
+        exp(-2 pi^2 |g|^2 <u_x^2>) of that model (with ``tds_absorption`` also
+        the absorption by the thermal diffuse scattering), and each snapshot
+        runs pass 2 only.  pass1="snapshot" repeats the whole calculation per
+        snapshot, so displacement waves longer than the cell pitch are also
+        propagated dynamically.
+
+        Args:
+            n_snapshots (int): Snapshots when ``seeds`` is None (seeds
+                temp_params[3] + 0, 1, ...).
+            snapshot_callback: optional callable (seed, psi) per snapshot.
+            **kwargs: passed to atomic_scattering_dynamical.
+
+        Returns:
+            dict: I_mean <|psi|^2>, psi_mean <psi>, I_coherent |<psi>|^2,
+            I_diffuse (<|psi|^2> - |<psi>|^2) n / (n - 1), seeds, msd_A2,
+            t_pass1_s, t_snapshot_s (list).
+        """
+        import time as _time
+        if not getattr(sample, "enable_temp", False):
+            raise ValueError("atomic_scattering_dynamical_thermal: no thermal model on the sample")
+        tp = list(sample.temp_params)
+        if seeds is None:
+            base = int(tp[3]) if tp[3] is not None else 0
+            seeds = [base + i for i in range(int(n_snapshots))]
+        seeds = [int(s) for s in seeds]
+        msd = float(sample.thermal_msd())
+        cache, t1, times = None, 0.0, []
+        I_sum, E_sum = None, None
+        try:
+            if str(pass1).lower() == "average":
+                cache = {}
+                sample.enable_temp = False
+                kw1 = dict(kwargs)
+                kw1["debye_waller_sigma2"] = msd
+                if tds_absorption:
+                    da = kw1.get("diffuse_absorption")
+                    da = dict(da) if isinstance(da, dict) else {}
+                    da["sigma2"] = msd
+                    kw1["diffuse_absorption"] = da
+                t0 = _time.time()
+                self.atomic_scattering_dynamical(sample, detector, stage, pass1_cache=cache,
+                                                 pass1_only=True, **kw1)
+                t1 = _time.time() - t0
+                sample.enable_temp = True
+            for s in seeds:
+                sample.temp_params = [tp[0], tp[1], tp[2], s]
+                t0 = _time.time()
+                psi = self.atomic_scattering_dynamical(sample, detector, stage, pass1_cache=cache,
+                                                       **kwargs)
+                times.append(_time.time() - t0)
+                I = np.abs(psi).astype(np.float64) ** 2
+                I_sum = I if I_sum is None else I_sum + I
+                E_sum = psi.astype(np.complex128) if E_sum is None else E_sum + psi
+                if snapshot_callback is not None:
+                    snapshot_callback(s, psi)
+        finally:
+            sample.enable_temp = True
+            sample.temp_params = tp
+            if cache is not None:
+                self.release_pass1_cache(cache)
+        n = len(seeds)
+        I_mean = I_sum / n
+        E_mean = E_sum / n
+        I_coh = np.abs(E_mean) ** 2
+        I_dif = (I_mean - I_coh) * (n / max(n - 1, 1))
+        return {"I_mean": I_mean, "psi_mean": E_mean, "I_coherent": I_coh, "I_diffuse": I_dif,
+                "seeds": seeds, "msd_A2": msd, "t_pass1_s": t1, "t_snapshot_s": times}
+
+    _FLUOR_SUM_SRC = r'''
+extern "C" __global__
+void fluor_depth_sum(const int nd, const int nb,
+                     const double* __restrict__ dep,
+                     const double* __restrict__ W,
+                     const double* __restrict__ S,
+                     const double* __restrict__ tab,
+                     const int* __restrict__ kidx,
+                     double* __restrict__ out)
+{
+    // tab per direction: sg, exit plane (A), Im kappa (1/A), |t|^2,
+    // l1, l2 (re, im, 1/A), z1, z2 (A), a1, a2, b1, b2 (re, im).
+    // Depths in double, the bounded scaled exponentials in float, sums in double.
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nd) return;
+    const double* t = tab + (size_t)i * 18;
+    const double sg = t[0], bnd = t[1];
+    const int k = kidx[i];
+    double acc = 0.0;
+    if (k < 0) {
+        const double ki2 = 2.0 * t[2];
+        for (int b = 0; b < nb; ++b) {
+            const double w = W[b];
+            if (w == 0.0) continue;
+            double d = sg * (bnd - dep[b]);
+            d = d > 0.0 ? d : 0.0;
+            acc += w * (double)expf((float)(-ki2 * d));
+        }
+        acc *= t[3];
+    } else {
+        const double* Sk = S + (size_t)k * nb * 2;
+        const float l1r = (float)t[4], l1i = (float)t[5], l2r = (float)t[6], l2i = (float)t[7];
+        const float a1r = (float)t[10], a1i = (float)t[11], a2r = (float)t[12], a2i = (float)t[13];
+        const float b1r = (float)t[14], b1i = (float)t[15], b2r = (float)t[16], b2i = (float)t[17];
+        for (int b = 0; b < nb; ++b) {
+            const double w = W[b];
+            if (w == 0.0) continue;
+            double d = sg * (bnd - dep[b]);
+            d = d > 0.0 ? d : 0.0;
+            const float x1 = (float)(d - t[8]), x2 = (float)(d - t[9]);
+            float s1, c1, s2, c2;
+            const float m1 = expf(l1r * x1), m2 = expf(l2r * x2);
+            sincosf(l1i * x1, &s1, &c1);
+            sincosf(l2i * x2, &s2, &c2);
+            const float e1r = m1 * c1, e1i = m1 * s1, e2r = m2 * c2, e2i = m2 * s2;
+            const float A0r = a1r * e1r - a1i * e1i + a2r * e2r - a2i * e2i;
+            const float A0i = a1r * e1i + a1i * e1r + a2r * e2i + a2i * e2r;
+            const float Agr = b1r * e1r - b1i * e1i + b2r * e2r - b2i * e2i;
+            const float Agi = b1r * e1i + b1i * e1r + b2r * e2i + b2i * e2r;
+            const double cr = (double)(A0r * Agr + A0i * Agi);
+            const double ci = (double)(A0r * Agi - A0i * Agr);
+            acc += w * (double)(A0r * A0r + A0i * A0i + Agr * Agr + Agi * Agi)
+                   + 2.0 * (cr * Sk[2 * b] - ci * Sk[2 * b + 1]);
+        }
+    }
+    out[i] = acc;
+}
+'''
+
+    @staticmethod
+    def _fluor_direction_table(tb, gk, rank=0):
+        """Per-direction rows of fluor_depth_sum (A units) from outgoing-wave tables; rank r: r-th nearest branch."""
+        pixf = np.asarray(tb["pixf"], dtype=np.float64)
+        pixb = np.asarray(tb["pixb"] if rank == 0 else tb["pixb_ranks"][rank], dtype=np.float64)
+        nd = pixf.shape[0]
+        tab = np.zeros((nd, 18), dtype=np.float64)
+        tab[:, 0] = pixf[:, 0, 0]
+        tab[:, 1] = pixf[:, 0, 1] * 1e10
+        tab[:, 2] = pixf[:, 0, 4] * 1e-10
+        # parallel to the faces: never leaves (as in the OUT_WAVE kernel)
+        tab[:, 3] = np.where(pixf[:, 0, 0] != 0.0, pixf[:, 0, 5] ** 2 + pixf[:, 0, 6] ** 2, 0.0)
+        tab[:, 4:8] = pixb[:, 4:8] * 1e-10
+        tab[:, 8:10] = pixb[:, 8:10] * 1e10
+        tab[:, 10:18] = pixb[:, 10:18]
+        kidx = np.full(nd, -1, dtype=np.int32)
+        on = pixb[:, 0] > 0.5
+        if on.any() and gk:
+            gt = pixb[on, 1:4] * 1e-10
+            dist = np.stack([np.linalg.norm(gt - g[None, :], axis=1) for g in gk], axis=1)
+            kidx[on] = np.argmin(dist, axis=1).astype(np.int32)
+        return tab, kidx
+
+    # -------------------------------------------------------------------------
+    # Incoherent layers (fluorescence, analytic TDS, Compton): the pass-1
+    # excitation summed per depth bin, then the exit absorption per direction.
+    # -------------------------------------------------------------------------
+    def _pass1_context(self, sample, detector, stage, pass1_cache, faces, kwargs):
+        """Pass 1 (reused, or run at target_phase_step 0.03) and face pair 0 of the slab."""
+        import time as _time
+        t0 = _time.time()
+        cache = pass1_cache if isinstance(pass1_cache, dict) else {}
+        if "env_store" not in cache:
+            kw1 = dict(kwargs)
+            kw1.setdefault("target_phase_step", 0.03)
+            self.atomic_scattering_dynamical(sample, detector, stage, pass1_cache=cache,
+                                             pass1_only=True, **kw1)
+        s_min_A, s_max_A = (float(v) for v in cache["depth_bounds"])
+        periodic = bool(cache.get("periodic", kwargs.get("periodic_transverse", False)))
+        R = np.asarray(stage.rotation, dtype=np.float64)
+        k_hat = np.asarray(self._direction, dtype=np.float64)
+        k_hat = k_hat / np.linalg.norm(k_hat)
+        if isinstance(faces, str):
+            if periodic:
+                n0, lo0, hi0 = k_hat, s_min_A, s_max_A
+            else:
+                n0 = R[:, 0] / np.linalg.norm(R[:, 0])
+                lo, hi = self._sample_face_bounds(sample, stage, [n0])
+                lo0, hi0 = float(lo[0]), float(hi[0])
+        else:
+            n0, lo0, hi0 = faces[0]
+            n0 = np.asarray(n0, dtype=np.float64) / np.linalg.norm(n0)
+            lo0, hi0 = float(lo0), float(hi0)
+        return {"cache": cache, "own_cache": not isinstance(pass1_cache, dict),
+                "t_pass1_s": _time.time() - t0, "s_min_A": s_min_A, "s_max_A": s_max_A,
+                "periodic": periodic,
+                "kernel_radius": cache.get("kernel_radius", kwargs.get("kernel_radius", 0)),
+                "R": R, "T": np.asarray(stage.translation, dtype=np.float64), "k_hat": k_hat,
+                "face": (n0, lo0, hi0)}
+
+    def _depth_bins(self, sample, stage, ctx, species=None, kossel=None, depth_bin_A=2.0,
+                    standing_wave=True):
+        """
+        Excitation sigma |sum_m E_m exp(2 pi i G_m . r)|^2 of the atoms by the
+        pass-1 wavefield, per depth bin along the face normal and species:
+        weight W, weight-mean depth and, per Kossel reflection g', the phase sums
+        sum |Psi|^2 exp(2 pi i g'.r).  species=None takes every species.
+        """
+        cache = ctx["cache"]
+        env_store, beam_info = cache["env_store"], cache["beam_info"]
+        n_final, edges_A = int(cache["n_final"]), cache["edges_A"]
+        M = len(beam_info)
+        NyB, NzB = int(self._beam_Ny), int(self._beam_Nz)
+        R, T = ctx["R"], ctx["T"]
+        n0, lo0, hi0 = ctx["face"]
+        db = float(depth_bin_A)
+        nb = max(1, int(np.ceil((hi0 - lo0) / db)) + 1)
+        gk = [np.asarray(g, dtype=np.float64) for g in (kossel or [])]
+        K = len(gk)
+        G_g = cp.asarray(np.array([np.asarray(b["G"], np.float64) for b in beam_info]))
+        gk_g = [cp.asarray(g) for g in gk]
+        n0_g = cp.asarray(n0)
+        acc = {}
+        for cid in range(1, int(sample.chunk_total or 0) + 1):
+            tbls = self._build_atom_table_for_multislice(
+                sample, stage, edges_A, n_final, only_chunks=[cid], keep_order=True)
+            if tbls is None:
+                continue
+            tbl = tbls[cid]
+            spc = np.asarray(tbl["all_spc"]).astype(str)
+            isel = (np.arange(spc.size) if species is None
+                    else np.nonzero(np.isin(spc, list(species)))[0])
+            if isel.size == 0:
+                continue
+            amps = self._sample_envelopes_from_store(
+                env_store, tbl, n_final, NyB, NzB, M, periodic=ctx["periodic"])
+            pos = np.asarray(sample.load_chunk_positions(cid, use_gpu=False),
+                             dtype=np.float64)[tbl["order"][isel]]
+            pos_g = cp.asarray(pos @ R.T + T)
+            amp_g = amps[cp.asarray(isel)].astype(cp.complex128)
+            del amps, pos
+            if standing_wave and M > 1:
+                psi = cp.zeros(isel.size, dtype=cp.complex128)
+                for m in range(M):
+                    psi += amp_g[:, m] * cp.exp(2j * np.pi * (pos_g @ G_g[m]))
+                I_exc = cp.abs(psi) ** 2
+                del psi
+            else:
+                I_exc = cp.sum(cp.abs(amp_g) ** 2, axis=1)
+            d = pos_g @ n0_g
+            b = cp.clip(cp.floor((d - lo0) / db).astype(cp.int64), 0, nb - 1)
+            spc_sel = spc[isel]
+            for s in np.unique(spc_sel):
+                ms_g = cp.asarray(np.nonzero(spc_sel == s)[0])
+                A = acc.setdefault(str(s), {"W": cp.zeros(nb), "D": cp.zeros(nb), "n": 0,
+                                            "S": [[cp.zeros(nb), cp.zeros(nb)] for _ in range(K)]})
+                w, bb = I_exc[ms_g], b[ms_g]
+                A["W"] += cp.bincount(bb, weights=w, minlength=nb)
+                A["D"] += cp.bincount(bb, weights=w * d[ms_g], minlength=nb)
+                A["n"] += int(ms_g.size)
+                for kk in range(K):
+                    ph = 2.0 * np.pi * (pos_g[ms_g] @ gk_g[kk])
+                    A["S"][kk][0] += cp.bincount(bb, weights=w * cp.cos(ph), minlength=nb)
+                    A["S"][kk][1] += cp.bincount(bb, weights=w * cp.sin(ph), minlength=nb)
+            del amp_g, pos_g, I_exc, d, b
+            cp.get_default_memory_pool().free_all_blocks()
+        centres = lo0 + (np.arange(nb) + 0.5) * db
+        bins = {}
+        for s, A in acc.items():
+            W, D = cp.asnumpy(A["W"]), cp.asnumpy(A["D"])
+            S = np.zeros((max(K, 1), nb, 2), dtype=np.float64)
+            for kk in range(K):
+                S[kk, :, 0] = cp.asnumpy(A["S"][kk][0])
+                S[kk, :, 1] = cp.asnumpy(A["S"][kk][1])
+            bins[s] = {"W": W, "dep": np.where(W > 0, D / np.where(W > 0, W, 1.0), centres),
+                       "S": S, "n": A["n"]}
+        return {"bins": bins, "nb": nb, "db": db, "centres": centres}
+
+    def _exit_sum(self, sample, stage, ctx, pts, spec, dep, W, S=None, g_sel=(), chig_sel=(),
+                  batch_directions=500_000, ranks=1, parts=False):
+        """
+        sum_b W_b |D(r, d_b)|^2 for the directions of pts (3, n): exit wave of
+        the averaged crystal at spec["energy_eV"] (spec: chi0, energy_eV, fresnel,
+        kossel_window, far_field_centre) or, near a Kossel reflection of g_sel,
+        the two-beam reversed wave with the phase sums S, sigma / pi averaged.
+        ranks > 1: the ``ranks`` branches nearest each direction (in Darwin
+        half-widths) add, I_0 + sum_r (I_r - I_0), I_0 the uncoupled exit (first
+        order in each coupling); ranks = 1: the nearest alone.
+        parts: a dict with the total, I_0, I_r (ranks, n), the branch indices
+        into g_sel (ranks, n; -1 none) and n_on, instead of (total, n_on).
+        """
+        import types as _types
+        if getattr(self, "_fluor_kern", None) is None:
+            self._fluor_kern = cp.RawModule(code=self._FLUOR_SUM_SRC).get_function("fluor_depth_sum")
+        kern = self._fluor_kern
+        g_sel = list(g_sel)
+        nr = max(1, int(ranks)) if g_sel else 1
+        pols = ("sigma", "pi") if g_sel else ("sigma",)
+        sp = dict(spec, faces=[ctx["face"]], kossel=g_sel, kossel_ranks=nr)
+        if g_sel:
+            sp["chi_g"] = list(chig_sel)
+        nb = int(np.asarray(W).size)
+        dep_g = cp.asarray(np.asarray(dep, dtype=np.float64))
+        W_g = cp.asarray(np.asarray(W, dtype=np.float64))
+        S_g = cp.asarray(np.ascontiguousarray(S if S is not None else np.zeros((1, nb, 2))))
+        n = pts.shape[1]
+        Ir = np.zeros((nr, n), dtype=np.float64)
+        kid = np.full((nr, n), -1, dtype=np.int32)
+        need_I0 = bool(g_sel) and (parts or nr > 1)
+        I0 = np.zeros(n, dtype=np.float64) if need_I0 else None
+        n_on = 0
+        bd = int(batch_directions)
+
+        def run(tab, kidx):
+            o_g = cp.zeros(tab.shape[0], dtype=cp.float64)
+            blk = 128
+            kern(((tab.shape[0] + blk - 1) // blk,), (blk,),
+                 (np.int32(tab.shape[0]), np.int32(nb), dep_g, W_g, S_g, cp.asarray(tab),
+                  cp.asarray(kidx), o_g))
+            return cp.asnumpy(o_g)
+
+        for a in range(0, n, bd):
+            z = min(n, a + bd)
+            sub = _types.SimpleNamespace(pixel_coordinates=pts[:, a:z])
+            for pol in pols:
+                tb = self._outgoing_wave_tables(sample, stage, sub, [], ctx["periodic"], ctx["s_min_A"],
+                                                ctx["s_max_A"], ctx["kernel_radius"], dict(sp, pol=pol))
+                for r in range(nr):
+                    tab, kidx = self._fluor_direction_table(tb, g_sel, r)
+                    if pol == "sigma":
+                        # the branch ranking (|alpha| / half width) is the same for pi
+                        n_on += int(np.count_nonzero(kidx >= 0)) if r == 0 else 0
+                        kid[r, a:z] = kidx
+                        if r == 0 and need_I0:
+                            # uncoupled exit: polarisation-independent
+                            I0[a:z] = run(tab, np.full(z - a, -1, dtype=np.int32))
+                    Ir[r, a:z] += run(tab, kidx) / len(pols)
+                    del tab, kidx
+                del tb
+        if nr == 1:
+            tot = Ir[0]
+        else:
+            tot = I0 + np.sum(Ir - I0[None, :], axis=0)
+        if parts:
+            return {"total": tot, "I0": I0 if I0 is not None else Ir[0], "I_r": Ir, "kidx": kid,
+                    "n_on": n_on}
+        return tot, n_on
+
+    @staticmethod
+    def _detector_points(detector, supersample=1):
+        """Pixel points (3, n) with ns x ns sub-points per pixel (pixel-grid interpolation); (pts, Ny, Nz, ns)."""
+        Ny, Nz = detector.shape
+        mp = np.asarray(detector.pixel_coordinates, dtype=np.float64)
+        ns = max(1, int(supersample))
+        if ns == 1:
+            return mp, Ny, Nz, 1
+        P = mp.reshape(3, Nz, Ny)
+        dPz = np.gradient(P, axis=1) if Nz > 1 else np.zeros_like(P)
+        dPy = np.gradient(P, axis=2) if Ny > 1 else np.zeros_like(P)
+        offs = (np.arange(ns) + 0.5) / ns - 0.5
+        pts = np.stack([P + oz * dPz + oy * dPy for oz in offs for oy in offs], axis=-1).reshape(3, -1)
+        return pts, Ny, Nz, ns
+
+    def _incoherent_polarization(self, r_hat, polarization):
+        """Polarization factor of the kernels: None/False 1, "unpolarized", or "beam"/True (create_beam state)."""
+        if polarization is None or polarization is False:
+            return 1.0
+        k_hat = np.asarray(self._direction, dtype=np.float64)
+        c2 = (k_hat / np.linalg.norm(k_hat)) @ r_hat
+        if str(polarization).lower() == "unpolarized":
+            return 0.5 * (1.0 + c2 * c2)
+        p, ex, ey, ez = self._polarization_state()
+        e_r = np.array([ex, ey, ez]) @ r_hat
+        return (1.0 - p) * 0.5 * (1.0 + c2 * c2) + p * (1.0 - e_r * e_r)
+
+    def atomic_fluorescence(self, sample, detector, stage, lines, kossel=None, pass1_cache=None,
+                            faces="auto", depth_bin_A=2.0, supersample=1, line_samples=48,
+                            line_margin=8.0, line_step_tol=2e-3, standing_wave=True, fresnel=True,
+                            kossel_window=None, far_field_centre=None, batch_directions=500_000,
+                            kossel_ranks=4, **kwargs):
+        """
+        Characteristic fluorescence of the emitting species, excited by the
+        dynamical wavefield of pass 1 and leaving through the averaged crystal
+        at the line energy.
+
+        Atom j of an emitting species absorbs at the rate
+            sigma_a |sum_m E_m(r_j) exp(2 pi i G_m . r_j)|^2,
+        sigma_a = 2 r_e lambda f''(E_beam), the standing waves of the beam set
+        included, and emits isotropically and incoherently the line photons
+        of ``yield`` per absorption.  Towards direction r the line leaves
+        through face pair 0 as t exp(i kappa d) of the averaged crystal at the
+        line energy (I_0) or, near a Kossel reflection g', as the two-beam
+        reversed wave |A_0(d) + A_g(d) exp(2 pi i g'.r_j)|^2, sigma and pi
+        averaged (tables of ``_outgoing_wave_tables``).  The deviations
+        I_g' - I_0 of the ``kossel_ranks`` reflections nearest each direction
+        (in Darwin half-widths) add: first order in each coupling, so the 1/alpha
+        tails of neighbouring lines add; cores overlap only at many-beam points.
+        The emission is incoherent, so the atoms are summed per depth bin
+        (weight, weight-mean depth and lattice-phase sums) and the bins per
+        direction on the GPU.
+
+        Args:
+            lines (list of dict): ``species``, ``energy_eV`` and ``yield``
+                (line photons per photoabsorption of the species at the beam
+                energy) or ``cross_section_A2`` (line production cross-section
+                per atom, A^2); optional ``name``.
+            kossel (list or None): g' (1/A, lab, no 2 pi) of the Kossel
+                reflections of the lines.
+            kossel_ranks (int): reflections per direction whose deviations
+                add, nearest first; 1 = the nearest alone.
+            pass1_cache (dict or None): filled cache of
+                atomic_scattering_dynamical (reused and kept), an empty dict
+                (filled by pass 1 with **kwargs and kept) or None (released).
+            faces: "auto" (face pair 0 of the outgoing-wave tables) or
+                [(normal, lo_A, hi_A)]: the slab the emission leaves.
+            depth_bin_A (float): depth bin along the face normal; each bin is
+                evaluated at its weight-mean depth.
+            supersample (int or "lines"): n x n directions per pixel
+                (pixel-grid interpolation), averaged.  "lines": one direction
+                per pixel, and on pixels within ``line_margin`` Darwin
+                half-widths of Kossel cones each such cone's deviation is its
+                pixel integral (``line_samples`` directions across the line,
+                that reflection alone; composite midpoint rule over the pixel's
+                trapezoidal distribution of r.g' - lambda |g'|^2 / 2, dense
+                over the line core) instead of its centre value; the other
+                ranks keep their centre values.  Pixel-integrated lines on
+                coarse grids.  Where the branch stops (gamma_h^2 = 9 (|chi_0| +
+                |alpha|), partner wave near grazing) its tail steps by about
+                |chi_g| / alpha; pixels the stop crosses are integrated too when
+                that step exceeds ``line_step_tol``.
+            standing_wave (bool): False excites with sum_m |E_m|^2 (no
+                standing wave).
+            **kwargs: atomic_scattering_dynamical arguments for pass 1;
+                target_phase_step defaults to 0.03 here, since the excitation
+                inherits the linear depth interpolation of the stored
+                envelopes, an intensity bias of about -dphi^2 / 6 for a phase
+                step dphi per slice (-0.24 % at 0.1, -0.02 % at 0.03).
+
+        Returns:
+            dict: line name -> (Nz, Ny) float64 dsigma/dOmega of the line
+            (m^2/sr, the units of |psi|^2), and ``info``.
+        """
+        import time as _time
+        ctx = self._pass1_context(sample, detector, stage, pass1_cache, faces, kwargs)
+        t0 = _time.time()
+        try:
+            s_min_A, s_max_A = ctx["s_min_A"], ctx["s_max_A"]
+            periodic, kernel_radius = ctx["periodic"], ctx["kernel_radius"]
+            k_hat = ctx["k_hat"]
+            n0, lo0, hi0 = ctx["face"]
+            r_e_A = 2.81794092e-5
+            lam_in_A = float(self._wavelength) * 1e10
+            db_f1f2 = self.parse_f1f2_db_all('f1f2_CromerLiberman.dat')
+            lines = [dict(ln) for ln in lines]
+            species = sorted({str(ln["species"]) for ln in lines})
+            sig_a = {}
+            for s in species:
+                f2 = (abs(complex(self.anomalous_term(self._energy, db_f1f2[s])).imag)
+                      if s in db_f1f2 else 0.0)
+                sig_a[s] = 2.0 * r_e_A * lam_in_A * f2
+            gk = [np.asarray(g, dtype=np.float64) for g in (kossel or [])]
+            K = len(gk)
+            dbins = self._depth_bins(sample, stage, ctx, species, gk, depth_bin_A, standing_wave)
+            bins, nb, db = dbins["bins"], dbins["nb"], dbins["db"]
+            for s in species:
+                bins.setdefault(s, {"W": np.zeros(nb), "dep": dbins["centres"].copy(),
+                                    "S": np.zeros((max(K, 1), nb, 2)), "n": 0})
+            t_bins = _time.time() - t0
+
+            # ---- directions (pixel-grid supersampling) ---------------------
+            Ny, Nz = detector.shape
+            mp = np.asarray(detector.pixel_coordinates, dtype=np.float64)
+            centre = (k_hat * 0.5 * (s_min_A + s_max_A) if far_field_centre is None
+                      else np.asarray(far_field_centre, dtype=np.float64))
+            line_mode = isinstance(supersample, str) and supersample.lower() == "lines"
+            if line_mode:
+                pts, ns = mp, 1
+                P = mp.reshape(3, Nz, Ny)
+                dPz = (np.gradient(P, axis=1) if Nz > 1 else np.zeros_like(P)).reshape(3, -1)
+                dPy = (np.gradient(P, axis=2) if Ny > 1 else np.zeros_like(P)).reshape(3, -1)
+
+                def _unit(p):
+                    v = p - centre[:, None]
+                    return v / np.linalg.norm(v, axis=0, keepdims=True)
+
+                u_c = _unit(mp)
+                du_y = _unit(mp + 0.5 * dPy) - _unit(mp - 0.5 * dPy)
+                du_z = _unit(mp + 0.5 * dPz) - _unit(mp - 0.5 * dPz)
+            else:
+                pts, Ny, Nz, ns = self._detector_points(detector, supersample)
+
+            out = {}
+            info = {"sigma_a_A2": sig_a, "n_bins": nb, "depth_bin_A": db,
+                    "faces": [ctx["face"]], "lines": [], "t_pass1_s": ctx["t_pass1_s"],
+                    "t_bins_s": t_bins,
+                    "excitation_sum": {s: float(bins[s]["W"].sum()) for s in species},
+                    "n_emitters": {s: int(bins[s]["n"]) for s in species},
+                    "depth_weights": {s: (bins[s]["dep"], bins[s]["W"]) for s in species}}
+            for line in lines:
+                t_l = _time.time()
+                s = str(line["species"])
+                E_l = float(line["energy_eV"])
+                name = str(line.get("name", f"{s} {E_l:.0f} eV"))
+                sig_l = (float(line["cross_section_A2"]) if "cross_section_A2" in line
+                         else float(line["yield"]) * sig_a[s])
+                chi0_l, chig_l = self._averaged_chi(sample, stage, s_min_A, s_max_A, gk,
+                                                    kernel_radius, periodic, energy_eV=E_l,
+                                                    cache=ctx["cache"])
+                spec = {"chi0": chi0_l, "energy_eV": E_l, "fresnel": fresnel,
+                        "kossel_window": kossel_window, "far_field_centre": centre}
+                Bn = bins[s]
+                n_near = 0
+                if not line_mode:
+                    vals, n_branch = self._exit_sum(sample, stage, ctx, pts, spec, Bn["dep"], Bn["W"],
+                                                    Bn["S"], gk, chig_l, batch_directions, ranks=kossel_ranks)
+                    I = vals.reshape(-1, ns * ns).mean(axis=1)
+                else:
+                    # centre: I_0 + sum_r (I_r - I_0) over the nearest ranks; a Kossel
+                    # line F crossing a pixel swaps its centre deviation for its pixel
+                    # integral <I_k> - I_0(c), <I_k> of line k alone over the pixel's
+                    # trapezoid distribution of f = r.g' - lambda |g'|^2 / 2
+                    lam_l = float(self._hq * self._c / E_l) * 1e10
+                    k_l = 2.0 * np.pi / lam_l
+                    npx = mp.shape[1]
+                    g0 = np.abs(n0 @ u_c)
+                    gmin = max(1e-3, 3.0 * float(np.sqrt(abs(chi0_l))))
+                    nu = -np.sign(n0 @ u_c)[None, :] * n0[:, None]
+                    P = self._exit_sum(sample, stage, ctx, mp, spec, Bn["dep"], Bn["W"], Bn["S"], gk, chig_l,
+                                       batch_directions, ranks=kossel_ranks, parts=True)
+                    I0c, kr, n_branch = P["I0"], P["kidx"], P["n_on"]
+                    dev_c = P["I_r"] - I0c[None, :]
+                    del P
+                    near = np.zeros(npx, dtype=bool)
+                    acc = np.zeros(npx, dtype=np.float64)
+                    n_f = np.zeros(npx, dtype=np.float64)
+                    own = np.zeros(kr.shape, dtype=bool)
+                    n_core = max(2, line_samples // 2)
+                    n_side = max(1, (line_samples - n_core) // 2)
+                    for kk, (g, (cg, cmg)) in enumerate(zip(gk, chig_l)):
+                        if lam_l * np.linalg.norm(g) / 2.0 >= 1.0 or abs(cg * cmg) == 0.0:
+                            continue
+                        f0 = g @ u_c - lam_l * (g @ g) / 2.0
+                        a_, b_ = g @ du_y, g @ du_z
+                        gg = np.sum((-k_l * u_c + 2.0 * np.pi * g[:, None]) * nu, axis=0) / k_l
+                        hw = np.sqrt(abs(cg * cmg)) * np.sqrt(np.abs(gg) / np.maximum(g0, 1e-6)) / lam_l
+                        T = 0.5 * (np.abs(a_) + np.abs(b_))
+                        # the branch holds for |f| < fcut (gamma_h condition, checked per
+                        # direction in _exit_sum); its tail steps there by ~|chi_g| / alpha_c
+                        fcut = np.maximum(gg * gg / 9.0 - abs(chi0_l), 0.0) / (2.0 * lam_l)
+                        step = np.sqrt(abs(cg * cmg)) / np.maximum(2.0 * lam_l * fcut, 1e-300)
+                        hit = ((np.abs(f0) < T + line_margin * hw)
+                               | ((np.abs(np.abs(f0) - fcut) < T) & (step > line_step_tol)))
+                        # validity on the line (alpha = 0)
+                        idx = np.nonzero(hit & (T > 0.0) & (g0 > gmin) & (np.abs(gg) > gmin)
+                                         & (gg * gg > 9.0 * abs(chi0_l)))[0]
+                        if idx.size == 0:
+                            continue
+                        near[idx] = True
+                        f0, a_, b_, hw, T, fc = f0[idx], a_[idx], b_[idx], hw[idx], T[idx], fcut[idx]
+                        A_, B_ = np.abs(a_), np.abs(b_)
+                        # composite midpoint rule: [-T, s0], [s0, c0], [c0, c1] (line core),
+                        # [c1, s1], [s1, T]; s0, s1 the branch stops (mid-side if outside)
+                        c0 = np.clip(-f0 - line_margin * hw, -T, T)
+                        c1 = np.clip(-f0 + line_margin * hw, -T, T)
+                        s0 = np.where(-f0 - fc > -T, np.clip(-f0 - fc, -T, c0), 0.5 * (c0 - T))
+                        s1 = np.where(-f0 + fc < T, np.clip(-f0 + fc, c1, T), 0.5 * (c1 + T))
+                        n_half = max(1, n_side // 2)
+                        segs = [(-T, s0, n_half), (s0, c0, n_half), (c0, c1, n_core), (c1, s1, n_half),
+                                (s1, T, n_half)]
+                        tau, wid = [], []
+                        for lo_s, hi_s, n_s in segs:
+                            v = (np.arange(n_s) + 0.5) / n_s
+                            tau.append(lo_s[:, None] + (hi_s - lo_s)[:, None] * v[None, :])
+                            wid.append(np.repeat(((hi_s - lo_s) / n_s)[:, None], n_s, axis=1))
+                        tau, wid = np.concatenate(tau, axis=1), np.concatenate(wid, axis=1)
+                        Lg = np.maximum(A_, B_)[:, None]
+                        Sm = np.minimum(A_, B_)[:, None]
+                        at = np.abs(tau)
+                        flat = at <= 0.5 * (Lg - Sm)
+                        ramp = ((0.5 * (Lg + Sm) - at) / np.maximum(Lg * Sm, 1e-300)).clip(0.0, None)
+                        p = np.where(flat, 1.0 / np.maximum(Lg, 1e-300), ramp)
+                        w = p * wid
+                        w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-300)
+                        den = (a_ * a_ + b_ * b_)[:, None]
+                        oy, oz = tau * a_[:, None] / den, tau * b_[:, None] / den
+                        pp = (mp[:, idx, None] + oy[None] * dPy[:, idx, None]
+                              + oz[None] * dPz[:, idx, None]).reshape(3, -1)
+                        v, nb_on = self._exit_sum(sample, stage, ctx, pp, spec, Bn["dep"], Bn["W"],
+                                                  Bn["S"][[kk]], [gk[kk]], [chig_l[kk]], batch_directions)
+                        n_branch += nb_on
+                        acc[idx] += np.sum(v.reshape(idx.size, -1) * w, axis=1)
+                        n_f[idx] += 1.0
+                        own[:, idx] |= kr[:, idx] == kk
+                    n_near = int(near.sum())
+                    # a crossing line outside the ranks adds its integral as well
+                    I = I0c + np.sum(np.where(own, 0.0, dev_c), axis=0) + acc - n_f * I0c
+                out[name] = (I * (sig_l / (4.0 * np.pi)) * 1e-20).reshape(Nz, Ny)
+                info["lines"].append({"name": name, "species": s, "energy_eV": E_l,
+                                      "cross_section_A2": sig_l, "chi0": chi0_l,
+                                      "chi_g": chig_l, "n_branch_dirs": n_branch,
+                                      "kossel_ranks": int(kossel_ranks),
+                                      "n_line_pixels": n_near, "t_s": _time.time() - t_l})
+                cp.get_default_memory_pool().free_all_blocks()
+            out["info"] = info
+            return out
+        finally:
+            if ctx["own_cache"]:
+                self.release_pass1_cache(ctx["cache"])
+
+    # -------------------------------------------------------------------------
+    # Lattice dynamics: Born-von Karman model of a monatomic fcc / bcc crystal,
+    # axially symmetric force constants (radial alpha, tangential beta) on the
+    # first two neighbour shells.
+    # -------------------------------------------------------------------------
+    _AMU_KG = 1.66053906660e-27
+    _HBAR = 1.054571817e-34
+    _KB = 1.380649e-23
+
+    @staticmethod
+    def _bvk_shells(lattice, M_conv):
+        """First and second neighbour vectors (A) of a monatomic fcc / bcc lattice; M_conv rows a1, a2, a3."""
+        import itertools
+        M = np.asarray(M_conv, dtype=np.float64)
+        cand = np.array(list(itertools.product((-1, 0, 1), repeat=3)), dtype=np.float64)
+        srt = np.sort(np.abs(cand), axis=1)
+        lat = str(lattice).lower()
+        if lat == "fcc":
+            s1 = 0.5 * cand[np.all(srt == (0, 1, 1), axis=1)]
+        elif lat == "bcc":
+            s1 = 0.5 * cand[np.all(srt == (1, 1, 1), axis=1)]
+        else:
+            raise ValueError(f"lattice {lattice!r}: 'fcc' or 'bcc'")
+        s2 = cand[np.all(srt == (0, 0, 1), axis=1)]
+        return [s1 @ M, s2 @ M]
+
+    @staticmethod
+    def _bvk_dynamical(q, shells, fc, mass_kg):
+        """D(q) (N, 3, 3) in s^-2: sum_shell sum_d [(alpha-beta) d^d^ + beta I](1 - cos q.d) / m; q in 1/A."""
+        q = np.atleast_2d(np.asarray(q, dtype=np.float64))
+        D = np.zeros((q.shape[0], 3, 3))
+        for vecs, (al, be) in zip(shells, fc):
+            for d in vecs:
+                dh = d / np.linalg.norm(d)
+                phi = (al - be) * np.outer(dh, dh) + be * np.eye(3)
+                D += (1.0 - np.cos(q @ d))[:, None, None] * phi
+        return D / mass_kg
+
+    @classmethod
+    def _mode_msd(cls, w, m, T_K, quantum=True):
+        """Mean-square amplitude per mode (m^2): hbar/(2 m w) coth(hbar w / 2 kT), or kT/(m w^2)."""
+        if quantum:
+            x = cls._HBAR * w / (2.0 * cls._KB * T_K)
+            return cls._HBAR / (2.0 * m * w) / np.tanh(np.maximum(x, 1e-12))
+        return cls._KB * T_K / (m * w * w)
+
+    @classmethod
+    def lattice_dynamics_fit(cls, lattice, a_A, mass_amu, C11, C12, C44, zone_boundary_THz=None):
+        """
+        Force constants [(alpha1, beta1), (alpha2, beta2)] (N/m) fitted to the
+        elastic constants (GPa; long-wave sound velocities along [100] and [110])
+        and, optionally, zone-boundary frequencies {"X_L", "X_T"} (THz) at
+        q = (1, 0, 0) 2 pi / a (X of fcc, H of bcc).
+        """
+        from scipy.optimize import least_squares
+        m = float(mass_amu) * cls._AMU_KG
+        lat = str(lattice).lower()
+        a = float(a_A)
+        shells = cls._bvk_shells(lat, a * np.eye(3))
+        rho = m / (a ** 3 * 1e-30 / (4.0 if lat == "fcc" else 2.0))
+        eps = 1e-4 * 2.0 * np.pi / a
+        tgt = {"100": np.sort([C11, C44, C44]),
+               "110": np.sort([0.5 * (C11 + C12) + C44, C44, 0.5 * (C11 - C12)])}
+        dirs = {"100": np.array([1.0, 0.0, 0.0]), "110": np.array([1.0, 1.0, 0.0]) / np.sqrt(2.0)}
+        zb = dict(zone_boundary_THz or {})
+        q_zb = 2.0 * np.pi / a * np.array([1.0, 0.0, 0.0])
+
+        def model(x):
+            fc = [(x[0], x[1]), (x[2], x[3])]
+            c = {k: np.sort(rho * np.linalg.eigvalsh(cls._bvk_dynamical(eps * u, shells, fc, m))[0]
+                            / (eps * 1e10) ** 2) / 1e9 for k, u in dirs.items()}
+            w2 = np.linalg.eigvalsh(cls._bvk_dynamical(q_zb, shells, fc, m))[0]
+            return c, np.sqrt(np.maximum(w2, 0.0)) / (2.0 * np.pi) / 1e12
+
+        def resid(x):
+            c, nu = model(x)
+            r = [(c[k] - tgt[k]) / tgt[k] for k in tgt]
+            r = list(np.concatenate(r))
+            if "X_L" in zb:
+                r.append((nu[2] - zb["X_L"]) / zb["X_L"])
+            if "X_T" in zb:
+                r.append((nu[0] - zb["X_T"]) / zb["X_T"])
+            return np.array(r)
+
+        x0 = np.array([C44 * 1e9 * a * 1e-10, 0.0, 0.0, 0.0])
+        sol = least_squares(resid, x0, x_scale=np.full(4, max(abs(x0[0]), 1.0)))
+        c, nu = model(sol.x)
+        return {"lattice": lat, "a_A": a, "mass_amu": float(mass_amu),
+                "force_constants": [(float(sol.x[0]), float(sol.x[1])), (float(sol.x[2]), float(sol.x[3]))],
+                "C_model_GPa": {k: v.tolist() for k, v in c.items()},
+                "C_target_GPa": {k: v.tolist() for k, v in tgt.items()},
+                "zone_boundary_model_THz": {"X_T": float(nu[0]), "X_L": float(nu[2])},
+                "rms_rel_residual": float(np.sqrt(np.mean(sol.fun ** 2)))}
+
+    @classmethod
+    def lattice_dynamics_msd(cls, lattice, a_A, mass_amu, force_constants, T_K, quantum=True, n_grid=32):
+        """<u_x^2> (A^2) of the force-constant model, Brillouin-zone average on a shifted grid."""
+        m = float(mass_amu) * cls._AMU_KG
+        shells = cls._bvk_shells(lattice, float(a_A) * np.eye(3))
+        g = (np.arange(n_grid) + 0.5) / n_grid * (4.0 * np.pi / float(a_A))
+        q = np.stack(np.meshgrid(g, g, g, indexing="ij"), axis=-1).reshape(-1, 3)
+        acc = 0.0
+        for i in range(0, q.shape[0], 100_000):
+            w2, V = np.linalg.eigh(cls._bvk_dynamical(q[i:i + 100_000], shells, force_constants, m))
+            A = cls._mode_msd(np.sqrt(np.maximum(w2, 1e-30)), m, T_K, quantum)
+            acc += float(np.sum(V[:, 0, :] ** 2 * A))
+        return acc / q.shape[0] * 1e20
+
+    @classmethod
+    def lattice_dynamics_dispersion(cls, lattice, a_A, mass_amu, force_constants, q_frac):
+        """Frequencies (THz, (N, 3) ascending) at q = q_frac 2 pi / a (crystal axes)."""
+        m = float(mass_amu) * cls._AMU_KG
+        shells = cls._bvk_shells(lattice, float(a_A) * np.eye(3))
+        q = 2.0 * np.pi / float(a_A) * np.atleast_2d(np.asarray(q_frac, dtype=np.float64))
+        w2 = np.linalg.eigvalsh(cls._bvk_dynamical(q, shells, force_constants, m))
+        return np.sqrt(np.maximum(w2, 0.0)) / (2.0 * np.pi) / 1e12
+
+    def _tds_one_phonon(self, Q, real_rows, recip_rows, lattice, shells_lab, fc, m, T_K, quantum,
+                        q_floor):
+        """sum_s (Q.e_s)^2 <|u_s|^2> (dimensionless; Q (N, 3) 1/A with 2 pi), q = Q - G at least q_floor from G."""
+        import itertools
+        h = Q @ real_rows.T / (2.0 * np.pi)
+        base = np.floor(h)
+        best = np.full(Q.shape[0], np.inf)
+        G_best = np.zeros_like(Q)
+        lat = str(lattice).lower()
+        for off in itertools.product((0.0, 1.0), repeat=3):
+            hk = base + np.array(off)
+            par = np.mod(hk, 2.0)
+            ok = (np.all(par == par[:, :1], axis=1) if lat == "fcc"
+                  else np.mod(hk.sum(axis=1), 2.0) == 0.0)
+            G = 2.0 * np.pi * hk @ recip_rows
+            d2 = np.sum((Q - G) ** 2, axis=1)
+            upd = ok & (d2 < best)
+            best[upd] = d2[upd]
+            G_best[upd] = G[upd]
+        q = Q - G_best
+        qn = np.linalg.norm(q, axis=1)
+        small = qn < q_floor
+        if small.any():
+            dirn = np.where(qn[small, None] > 0, q[small] / np.maximum(qn[small, None], 1e-300),
+                            np.array([1.0, 0.0, 0.0]))
+            q[small] = q_floor * dirn
+        w2, V = np.linalg.eigh(self._bvk_dynamical(q, shells_lab, fc, m))
+        A = self._mode_msd(np.sqrt(np.maximum(w2, 1e-30)), m, T_K, quantum) * 1e20
+        proj = np.einsum("ni,nis->ns", Q, V)
+        return np.sum(proj * proj * A, axis=1)
+
+    @staticmethod
+    def _edge_energies_eV(symbol):
+        """Absorption edges K, L1-L3, M1-M5 (eV, xraylib); empty without xraylib."""
+        key = ("edges", str(symbol))
+        v = beam._DB_CACHE.get(key)
+        if v is None:
+            out = []
+            try:
+                import xraylib
+                Z = xraylib.SymbolToAtomicNumber(str(symbol))
+                for sh in range(9):
+                    try:
+                        e = float(xraylib.EdgeEnergy(Z, sh)) * 1e3
+                    except Exception:
+                        continue
+                    if e > 0:
+                        out.append(e)
+            except Exception:
+                pass
+            v = np.array(sorted(out), dtype=np.float64)
+            beam._DB_CACHE[key] = v
+        return v
+
+    @staticmethod
+    def _anomalous_sharp(energy, symbol, table):
+        """
+        anomalous_term with sharp absorption edges.  The tables bracket an edge
+        by two points up to ~40 eV apart (Cu K: 8978 and 9015 eV), and linear
+        interpolation turns the f'' step into a ramp.  Inside such an interval
+        (f'' rising by > 30 %) f'' is extrapolated from the neighbouring interval
+        on the energy's side of the edge (xraylib edge energy; without one, the
+        lower point).  f' stays interpolated (continuous).
+        """
+        val = complex(beam.anomalous_term(energy, table))
+        E = table[:, 0].astype(np.float64)
+        f2 = table[:, 2].astype(np.float64)
+        i = int(np.searchsorted(E, energy))
+        if i < 2 or i > len(E) - 2 or not f2[i] > 1.3 * f2[i - 1]:
+            return val
+        ed = beam._edge_energies_eV(symbol)
+        ed = ed[(ed >= E[i - 1]) & (ed <= E[i])]
+        e_edge = float(ed[0]) if ed.size else float(E[i - 1])
+        j0, j1 = (i - 2, i - 1) if energy < e_edge else (i, i + 1)
+        f2e = f2[j0] + (f2[j1] - f2[j0]) * (float(energy) - E[j0]) / (E[j1] - E[j0])
+        return complex(val.real, -max(f2e, 0.0))
+
+    def _species_factors(self, species, Q_perA, energy_eV):
+        """f0(Q) + f' - i f'' per species (Q with 2 pi, 1/A), sharp edges (_anomalous_sharp)."""
+        db_f0 = self.parse_f0_db_all('f0_WaasKirf.dat')
+        db_f1f2 = self.parse_f1f2_db_all('f1f2_CromerLiberman.dat')
+        s2 = (np.asarray(Q_perA, dtype=np.float64) / (4.0 * np.pi)) ** 2
+        out = {}
+        for s in species:
+            p = db_f0.get(s)
+            f0 = 0.0 if p is None else p[5] + sum(p[i] * np.exp(-p[6 + i] * s2) for i in range(5))
+            an = self._anomalous_sharp(float(energy_eV), s, db_f1f2[s]) if s in db_f1f2 else 0j
+            out[s] = f0 + an
+        return out
+
+    def scattering_tds_analytic(self, sample, detector, stage, crystal, lattice, mass_amu,
+                                C11=None, C12=None, C44=None, zone_boundary_THz=None,
+                                force_constants=None, T_K=295.0, quantum=True, multiphonon=True,
+                                polarization=None, pass1_cache=None, faces="auto", depth_bin_A=10.0,
+                                q_floor_perA=1e-3, supersample=1, far_field_centre=None,
+                                batch_directions=500_000, info=None, **kwargs):
+        """
+        Thermal diffuse scattering of the averaged crystal from lattice dynamics,
+        per pixel (m^2/sr, the units of |psi|^2), without the atoms' positions.
+
+        Per atom, one phonon:
+            r_e^2 |f|^2 e^{-2M} sum_s (Q.e_s)^2 hbar/(2 m w_s) coth(hbar w_s / 2kT)
+        with w_s, e_s of the Born-von Karman model at q = Q - G (G the nearest
+        reflection, |q| >= q_floor_perA); multiphonon adds the incoherent
+        approximation r_e^2 <|f|^2> [1 - e^{-2M}(1 + 2M)].  2M = Q^2 <u_x^2> of
+        the same model (quantum or classical occupation).  f: f0(Q) + f' - i f''
+        at the beam energy, concentration-mean for several species (virtual
+        crystal, one mass).  Times the pass-1 excitation of the atoms per depth,
+        absorbed on the way out (exit wave of the averaged crystal at the beam
+        energy, no Kossel branch) and the polarization factor.
+
+        Args:
+            crystal: Crystal (lattice_matrix_conventional, rotated); the stage
+                rotation is applied.
+            lattice: "fcc" or "bcc" (monatomic Bravais lattice).
+            mass_amu: atomic (or mean) mass.
+            C11, C12, C44 (GPa), zone_boundary_THz ({"X_L", "X_T"}): fitted by
+                lattice_dynamics_fit; or force_constants [(alpha1, beta1),
+                (alpha2, beta2)] in N/m.
+            polarization: None (factor 1, as the kernels without
+                apply_polarization), "unpolarized" or "beam".
+            info (dict): filled with the model, <u_x^2> and timings.
+            **kwargs: pass-1 arguments when no filled pass1_cache is given.
+        """
+        import time as _time
+        ctx = self._pass1_context(sample, detector, stage, pass1_cache, faces, kwargs)
+        t0 = _time.time()
+        try:
+            real_rows = np.asarray(crystal.lattice_matrix_conventional, dtype=np.float64) @ ctx["R"].T
+            V = float(abs(np.linalg.det(real_rows)))
+            recip_rows = np.array([np.cross(real_rows[(i + 1) % 3], real_rows[(i + 2) % 3]) / V
+                                   for i in range(3)])
+            a_A = float(np.linalg.norm(real_rows[0]))
+            fit = None
+            if force_constants is None:
+                fit = self.lattice_dynamics_fit(lattice, a_A, mass_amu, C11, C12, C44, zone_boundary_THz)
+                fc = fit["force_constants"]
+            else:
+                fc = [tuple(float(v) for v in f) for f in force_constants]
+            m = float(mass_amu) * self._AMU_KG
+            ux2 = self.lattice_dynamics_msd(lattice, a_A, mass_amu, fc, T_K, quantum)
+            shells_lab = self._bvk_shells(lattice, real_rows)
+            dbins = self._depth_bins(sample, stage, ctx, None, None, depth_bin_A, True)
+            bins = dbins["bins"]
+            W = sum(b["W"] for b in bins.values())
+            dep = np.where(W > 0, sum(b["W"] * b["dep"] for b in bins.values()) / np.where(W > 0, W, 1.0),
+                           dbins["centres"])
+            n_tot = float(sum(b["n"] for b in bins.values()))
+            frac = {s: b["n"] / n_tot for s, b in bins.items()}
+
+            pts, Ny, Nz, ns = self._detector_points(detector, supersample)
+            centre = (ctx["k_hat"] * 0.5 * (ctx["s_min_A"] + ctx["s_max_A"]) if far_field_centre is None
+                      else np.asarray(far_field_centre, dtype=np.float64))
+            rel = pts - centre[:, None]
+            r_hat = rel / np.linalg.norm(rel, axis=0, keepdims=True)
+            k = 2.0 * np.pi / (float(self._wavelength) * 1e10)
+            Qv = (k * (r_hat - ctx["k_hat"][:, None])).T
+            Qm = np.linalg.norm(Qv, axis=1)
+            ff = self._species_factors(list(frac), Qm, self._energy)
+            f_mean = sum(frac[s] * ff[s] for s in frac)
+            f2_mean = sum(frac[s] * np.abs(ff[s]) ** 2 for s in frac)
+            two_M = Qm * Qm * ux2
+            one = np.zeros(Qm.size)
+            for i in range(0, Qm.size, 500_000):
+                sl = slice(i, i + 500_000)
+                one[sl] = self._tds_one_phonon(Qv[sl], real_rows, recip_rows, lattice, shells_lab, fc,
+                                               m, T_K, quantum, float(q_floor_perA))
+            one *= np.abs(f_mean) ** 2 * np.exp(-two_M)
+            multi = (f2_mean * (1.0 - np.exp(-two_M) * (1.0 + two_M)) if multiphonon
+                     else np.zeros_like(one))
+            pol = self._incoherent_polarization(r_hat, polarization)
+            chi0 = self._averaged_chi(sample, stage, ctx["s_min_A"], ctx["s_max_A"], [],
+                                      ctx["kernel_radius"], ctx["periodic"], cache=ctx["cache"])[0]
+            spec = {"chi0": chi0, "energy_eV": float(self._energy), "fresnel": True,
+                    "far_field_centre": centre}
+            n_eff, _ = self._exit_sum(sample, stage, ctx, pts, spec, dep, W,
+                                      batch_directions=batch_directions)
+            r_e_m = 2.81794092e-15
+            I = r_e_m ** 2 * (one + multi) * pol * n_eff
+            if info is not None:
+                info.update({"force_constants_Nm": fc, "fit": fit, "ux2_A2": ux2,
+                             "B_A2": 8.0 * np.pi ** 2 * ux2, "n_atoms": n_tot,
+                             "one_phonon_mean": float(np.mean(one)), "multiphonon_mean": float(np.mean(multi)),
+                             "t_pass1_s": ctx["t_pass1_s"], "t_s": _time.time() - t0})
+            return I.reshape(-1, ns * ns).mean(axis=1).reshape(Nz, Ny)
+        finally:
+            if ctx["own_cache"]:
+                self.release_pass1_cache(ctx["cache"])
+
+    @staticmethod
+    def _compton_shells(symbol):
+        """
+        Shells for the Compton impulse approximation (xraylib, Biggs et al.
+        profiles): [(electrons, binding eV, p a.u. >= 0, 2 int_0^p J dp per
+        electron)].  One unbound shell with the total profile when the shell
+        tables are incomplete; [] without xraylib or for an unknown symbol.
+        """
+        key = ("compton_shells", str(symbol))
+        v = beam._DB_CACHE.get(key)
+        if v is not None:
+            return v
+        p = np.linspace(0.0, 100.0, 4001)
+
+        def cum(J):
+            F = np.concatenate([[0.0], np.cumsum(0.5 * (J[1:] + J[:-1]) * np.diff(p))])
+            return F / F[-1]
+        v = []
+        try:
+            import xraylib
+            Z = int(xraylib.SymbolToAtomicNumber(str(symbol)))
+        except Exception:
+            Z = 0
+        if Z > 0:
+            try:
+                n_tot = 0.0
+                for sh in range(31):
+                    try:
+                        n = float(xraylib.ElectronConfig(Z, sh))
+                    except Exception:
+                        continue
+                    if n <= 0:
+                        continue
+                    try:
+                        U = float(xraylib.EdgeEnergy(Z, sh)) * 1e3
+                    except Exception:
+                        U = 0.0
+                    J = np.array([xraylib.ComptonProfile_Partial(Z, sh, float(x)) for x in p])
+                    v.append((n, U, p, cum(J)))
+                    n_tot += n
+                if abs(n_tot - Z) > 0.5:
+                    raise ValueError("incomplete shells")
+            except Exception:
+                try:
+                    J = np.array([xraylib.ComptonProfile(Z, float(x)) for x in p])
+                    v = [(float(Z), 0.0, p, cum(J))]
+                except Exception:
+                    v = []
+        beam._DB_CACHE[key] = v
+        return v
+
+    @staticmethod
+    def _compton_node_weights(shells, E, c, nodes, edges=(), dE=2.0):
+        """
+        Hat weights (len(nodes), len(c)) of the Compton photon energy E' at
+        cos 2theta = c, normalised per angle: sum_n w_n T(nodes_n) integrates
+        an exit factor T linear in E' between nodes (no interval may span an
+        edge).  Impulse approximation per shell (n, U, p, F):
+            dN = n dC(p_z) for E' < E - U,
+            p_z = 137.036 (E E' (1 - c) - m c^2 (E - E')) / (m c^2 c|q|),
+        C the cumulative profile; weight outside the nodes goes to the end
+        node.  shells [] -> the free-electron energy E_C.
+        """
+        mc2 = 510998.95
+        c = np.asarray(c, dtype=np.float64).reshape(-1, 1)
+        nodes = np.asarray(nodes, dtype=np.float64)
+        lo, hi = float(nodes[0]), float(nodes[-1])
+
+        def spread(x):
+            x = np.clip(x, lo, hi)
+            k = np.clip(np.searchsorted(nodes, x, side="right") - 1, 0, nodes.size - 2)
+            return k, (x - nodes[k]) / (nodes[k + 1] - nodes[k])
+        if not shells:
+            Ec = E / (1.0 + E / mc2 * (1.0 - c[:, 0]))
+            k, f = spread(Ec)
+            H = np.zeros((nodes.size, c.shape[0]))
+            j = np.arange(c.shape[0])
+            H[k, j] += 1.0 - f
+            H[k + 1, j] += f
+            return H
+
+        def pz(Ep):
+            q = np.sqrt(np.maximum(E * E + Ep * Ep - 2.0 * E * Ep * c, 1e-12))
+            return 137.036 * (E * Ep * (1.0 - c) - mc2 * (E - Ep)) / (mc2 * q)
+        b = np.linspace(lo, hi, max(2, int(np.ceil((hi - lo) / dE)) + 1))
+        ed = np.asarray([e for e in edges if lo + 1.0 < e < hi - 1.0], dtype=np.float64)
+        if ed.size:
+            b = np.unique(np.concatenate([b[np.min(np.abs(b[:, None] - ed[None, :]), axis=1) > 0.5],
+                                          ed, [lo, hi]]))
+        P = pz(b[None, :])
+        cdf = np.zeros_like(P)
+        tot = np.zeros(c.shape[0])
+        for n, U, pg, F in shells:
+            if U >= E:
+                continue
+            pm = pz(np.full((1, 1), E - U))
+
+            def C(x):
+                return 0.5 + 0.5 * np.sign(x) * np.interp(np.abs(x), pg, F)
+            cdf += n * C(np.minimum(P, pm))
+            tot += n * C(pm[:, 0])
+        cdf = np.maximum.accumulate(cdf, axis=1)
+        k, f = spread(0.5 * (b[1:] + b[:-1]))
+        A = np.zeros((b.size - 1, nodes.size))
+        r = np.arange(b.size - 1)
+        A[r, k] += 1.0 - f
+        A[r, k + 1] += f
+        H = (np.diff(cdf, axis=1) @ A).T
+        H[0] += cdf[:, 0]
+        H[-1] += np.maximum(tot - cdf[:, -1], 0.0)
+        return H / np.maximum(tot, 1e-300)[None, :]
+
+    @staticmethod
+    def _compton_nodes(E, c_min, edges, step, p_cut=40.0):
+        """
+        Energy nodes for the Compton exit factor: [E_lo, E] (E_lo: p_z = -p_cut
+        a.u. at cos 2theta = c_min), a node pair 1e-3 eV around each edge
+        inside, spacing <= step * E.
+        """
+        mc2 = 510998.95
+        Et = np.linspace(0.05 * E, E, 20001)
+        q = np.sqrt(np.maximum(E * E + Et * Et - 2.0 * E * Et * c_min, 1e-12))
+        pzt = 137.036 * (E * Et * (1.0 - c_min) - mc2 * (E - Et)) / (mc2 * q)
+        lo = float(Et[int(np.argmax(pzt > -p_cut))])
+        ed = sorted(float(e) for e in edges if lo + 1.0 < e < E - 1.0)
+        anchors = [(lo, lo)] + [(e - 1e-3, e + 1e-3) for e in ed] + [(E, E)]
+        out = []
+        for (_, a), (b, _) in zip(anchors[:-1], anchors[1:]):
+            out.extend(np.linspace(a, b, max(1, int(np.ceil((b - a) / (step * E)))) + 1))
+        return np.unique(np.asarray(out))
+
+    def scattering_compton(self, sample, detector, stage, polarization=None, S_table=None,
+                           pass1_cache=None, faces="auto", depth_bin_A=10.0, n_energy_groups=16,
+                           shifted_exit=True, energy_profile=True, profile_step=0.02,
+                           supersample=1, far_field_centre=None,
+                           batch_directions=500_000, info=None, **kwargs):
+        """
+        Compton scattering per pixel (m^2/sr), independent atoms:
+            r_e^2 S(x, Z) R(2theta) P,  x = sin(theta) / lambda,
+        S the incoherent scattering function (xraylib SF_Compt, or S_table
+        {species: (x, S)}), R = (E_C/E)^2 (E_C/E + E/E_C - sin^2 2theta) /
+        (1 + cos^2 2theta) the Klein-Nishina factor relative to Thomson,
+        E_C = E / (1 + E (1 - cos 2theta) / m c^2), P the polarization factor
+        (None: 1).  Times the pass-1 excitation per depth with the exit
+        absorption at the scattered energy E', chi_0(E') scaled from the
+        deposited chi_0 by lambda^2 and the species' f0(0) + f' - i f'' with
+        sharp edges.  The detector integrates over energy.
+        energy_profile=True: E' Doppler-broadened as in the impulse
+        approximation (_compton_node_weights; xraylib shell profiles J_i and
+        binding energies U_i, only E - E' > U_i), the distribution normalised
+        per direction (S keeps the total); the exit factor interpolated
+        linearly in E' between nodes <= profile_step * E apart, split at the
+        absorption edges.  Species without shell data scatter at E_C.
+        energy_profile=False: at E_C, pixels grouped in n_energy_groups
+        energies split at the edges.
+        shifted_exit=False absorbs on the way out at the beam energy instead.
+        """
+        import time as _time
+        ctx = self._pass1_context(sample, detector, stage, pass1_cache, faces, kwargs)
+        t0 = _time.time()
+        try:
+            dbins = self._depth_bins(sample, stage, ctx, None, None, depth_bin_A, True)
+            bins = dbins["bins"]
+            n_tot = float(sum(b["n"] for b in bins.values()))
+            frac = {s: b["n"] / n_tot for s, b in bins.items()}
+            pts, Ny, Nz, ns = self._detector_points(detector, supersample)
+            centre = (ctx["k_hat"] * 0.5 * (ctx["s_min_A"] + ctx["s_max_A"]) if far_field_centre is None
+                      else np.asarray(far_field_centre, dtype=np.float64))
+            rel = pts - centre[:, None]
+            r_hat = rel / np.linalg.norm(rel, axis=0, keepdims=True)
+            c2 = np.clip(ctx["k_hat"] @ r_hat, -1.0, 1.0)
+            E = float(self._energy)
+            mc2 = 510998.95
+            Ep = E / (1.0 + E / mc2 * (1.0 - c2))
+            lam_A = float(self._wavelength) * 1e10
+            x = np.sqrt(np.maximum(0.5 * (1.0 - c2), 0.0)) / lam_A
+            rKN = (Ep / E) ** 2 * (Ep / E + E / Ep - (1.0 - c2 * c2)) / (1.0 + c2 * c2)
+            pol = self._incoherent_polarization(r_hat, polarization)
+            S = {}
+            for s in frac:
+                if S_table is not None and s in S_table:
+                    xs, Ss = (np.asarray(v, dtype=np.float64) for v in S_table[s])
+                else:
+                    import xraylib
+                    Z = xraylib.SymbolToAtomicNumber(s)
+                    xs = np.linspace(1e-3, max(float(x.max()), 2e-3) * 1.01, 2000)   # xraylib: x >= 1e-3
+                    Ss = np.array([xraylib.SF_Compt(Z, float(v)) for v in xs])
+                    xs, Ss = np.concatenate([[0.0], xs]), np.concatenate([[0.0], Ss])
+                S[s] = np.interp(x, xs, Ss)
+            chi0_in = self._averaged_chi(sample, stage, ctx["s_min_A"], ctx["s_max_A"], [],
+                                         ctx["kernel_radius"], ctx["periodic"], cache=ctx["cache"])[0]
+
+            def _F(e):
+                f = self._species_factors(list(frac), np.zeros(1), e)
+                return sum(frac[s] * complex(f[s][0]) for s in frac)
+
+            F_in = _F(E)
+            total = np.zeros(Ep.size)
+            prof = bool(shifted_exit and energy_profile)
+            if prof:
+                ed_all = sorted({float(e) for s in frac for e in self._edge_energies_eV(s)})
+                th = np.arccos(c2)
+                cg = np.cos(np.linspace(float(th.max()), float(th.min()), 1024))
+                nodes = self._compton_nodes(E, float(cg[0]), ed_all, float(profile_step))
+                H = {s: self._compton_node_weights(self._compton_shells(s), E, cg, nodes, ed_all)
+                     for s in frac}
+                for s in frac:      # nodes below 1e-5 of an angle's total: weight to its largest node
+                    h = H[s]
+                    low = h < 1e-5
+                    moved = np.sum(np.where(low, h, 0.0), axis=0)
+                    h[low] = 0.0
+                    h[np.argmax(h, axis=0), np.arange(h.shape[1])] += moved
+                n_eval = 0
+                for n, En in enumerate(nodes):
+                    hs = {s: np.interp(c2, cg, H[s][n]) for s in frac}
+                    idx = np.nonzero(np.max(np.stack([hs[s] for s in frac]), axis=0) > 0.0)[0]
+                    if idx.size == 0:
+                        continue
+                    n_eval += idx.size
+                    chi0_g = chi0_in * (E / En) ** 2 * _F(En) / F_in
+                    spec = {"chi0": chi0_g, "energy_eV": float(En), "fresnel": True, "far_field_centre": centre}
+                    for s, b in bins.items():
+                        v, _ = self._exit_sum(sample, stage, ctx, pts[:, idx], spec, b["dep"], b["W"],
+                                              batch_directions=batch_directions)
+                        total[idx] += S[s][idx] * hs[s][idx] * v
+            else:
+                edges = np.linspace(float(Ep.min()), float(Ep.max()) + 1e-6, int(n_energy_groups) + 1)
+                cuts = [e for s in frac for e in self._edge_energies_eV(s) if Ep.min() < e < Ep.max()]
+                edges = np.unique(np.concatenate([edges, np.asarray(cuts, dtype=np.float64)]))  # no group spans an edge
+                grp = (np.clip(np.searchsorted(edges, Ep, side="right") - 1, 0, len(edges) - 2)
+                       if shifted_exit else np.zeros(Ep.size, dtype=np.int64))
+                for gi in np.unique(grp):
+                    idx = np.nonzero(grp == gi)[0]
+                    Eg = float(np.mean(Ep[idx])) if shifted_exit else E
+                    chi0_g = chi0_in * (E / Eg) ** 2 * _F(Eg) / F_in
+                    spec = {"chi0": chi0_g, "energy_eV": Eg, "fresnel": True, "far_field_centre": centre}
+                    for s, b in bins.items():
+                        v, _ = self._exit_sum(sample, stage, ctx, pts[:, idx], spec, b["dep"], b["W"],
+                                              batch_directions=batch_directions)
+                        total[idx] += S[s][idx] * v
+            r_e_m = 2.81794092e-15
+            I = r_e_m ** 2 * rKN * pol * total
+            if info is not None:
+                info.update({"E_prime_range_eV": [float(Ep.min()), float(Ep.max())], "n_atoms": n_tot,
+                             "energy_profile": prof, "t_pass1_s": ctx["t_pass1_s"], "t_s": _time.time() - t0})
+                if prof:
+                    info.update({"profile_nodes_eV": [float(nodes[0]), float(nodes[-1]), int(nodes.size)],
+                                 "profile_directions_per_pixel": n_eval / max(Ep.size, 1)})
+                else:
+                    info["n_energy_groups"] = int(len(np.unique(grp)))
+            return I.reshape(-1, ns * ns).mean(axis=1).reshape(Nz, Ny)
+        finally:
+            if ctx["own_cache"]:
+                self.release_pass1_cache(ctx["cache"])
+
+    # -------------------------------------------------------------------------
+    # Feature switches and the layered simulation.
+    # -------------------------------------------------------------------------
+    FEATURES = ("outgoing", "kossel", "diffuse_absorption", "debye_waller_sigma2", "extend_beams",
+                "thermal", "fluorescence", "tds_analytic", "compton")
+    _KERNEL_FEATURES = ("outgoing", "kossel", "diffuse_absorption", "debye_waller_sigma2",
+                        "extend_beams")
+
+    def set_features(self, **kw):
+        """
+        Switch the add-ons on top of the scattering kernels.  All are off by
+        default; name=None or False switches one off, True switches a dict-type
+        one on with its defaults.
+
+            outgoing             exit wave (spec of _outgoing_wave_tables)
+            kossel               Kossel branch of the exit wave: [g'] (1/A, lab)
+            diffuse_absorption   optical potential of the sub-grid disorder
+            debye_waller_sigma2  Debye-Waller scaling of the pass-1 maps (A^2)
+            extend_beams         beam-set extension by a Born check
+            thermal              frozen-phonon average over the sample's thermal model
+                                 (n_snapshots, seeds, pass1, tds_absorption)
+            fluorescence         characteristic lines (atomic_fluorescence arguments)
+            tds_analytic         lattice-dynamics TDS (scattering_tds_analytic arguments)
+            compton              Compton scattering (scattering_compton arguments)
+
+        atomic_scattering_dynamical reads the first five for its arguments left
+        at None; simulate() runs all of them.
+        """
+        unknown = sorted(set(kw) - set(self.FEATURES))
+        if unknown:
+            raise KeyError(f"unknown features {unknown}; known: {self.FEATURES}")
+        F = dict(getattr(self, "_features", None) or {})
+        for k, v in kw.items():
+            if v is None or v is False:
+                F.pop(k, None)
+            else:
+                F[k] = {} if v is True else v
+        self._features = F
+        return dict(F)
+
+    def get_features(self):
+        """The switched-on features {name: spec}."""
+        return dict(getattr(self, "_features", None) or {})
+
+    def reset_features(self):
+        """Switch every feature off."""
+        self._features = {}
+
+    def features_summary(self):
+        """One line per feature: on (with its keys) or off."""
+        F = self.get_features()
+        rows = []
+        for k in self.FEATURES:
+            if k in F:
+                v = F[k]
+                desc = (", ".join(sorted(v)) if isinstance(v, dict) and v else
+                        (f"{len(v)} entries" if isinstance(v, (list, tuple)) else repr(v)))
+                rows.append(f"{k:20s} on   {desc}")
+            else:
+                rows.append(f"{k:20s} off")
+        return "\n".join(rows)
+
+    def simulate(self, sample, detector, stage, kernel="dynamical", features=None, pass1_cache=None,
+                 include_elastic=True, **kwargs):
+        """
+        Scattering of the kernel plus the incoherent layers switched on, as
+        separate maps (m^2/sr, (Nz, Ny)).
+
+        Args:
+            kernel: "dynamical" (atomic_scattering_dynamical) or "kinematic"
+                (atomic_scattering_kinematic; the kernel-level features do not
+                apply, the incoherent layers use an M = 1 pass 1).
+            features (dict or None): overrides of set_features for this call
+                ({name: spec, or None / False to switch off}).
+            include_elastic (bool): False skips the kernel (incoherent layers
+                only; elastic is zero).
+            **kwargs: kernel arguments (M, g_vectors, use_gpu,
+                periodic_transverse, ...).
+
+        Returns:
+            dict: elastic (|psi|^2, or the frozen-phonon mean), psi (None when
+            averaged), layers {name: map}, total, features (as used), info.
+        """
+        import inspect
+        F = self.get_features()
+        for k, v in (features or {}).items():
+            if k not in self.FEATURES:
+                raise KeyError(f"unknown feature {k!r}")
+            if v is None or v is False:
+                F.pop(k, None)
+            else:
+                F[k] = {} if v is True else v
+        kin = str(kernel).lower() == "kinematic"
+        if kin and any(k in F for k in self._KERNEL_FEATURES):
+            raise ValueError("kinematic kernel: features " + ", ".join(
+                k for k in self._KERNEL_FEATURES if k in F) + " need the dynamical kernel")
+        saved = getattr(self, "_features", None)
+        self._features = F
+        dyn_keys = set(inspect.signature(self.atomic_scattering_dynamical).parameters)
+        kin_keys = set(inspect.signature(self.atomic_scattering_kinematic).parameters)
+        kw_dyn = {k: v for k, v in kwargs.items() if k in dyn_keys}
+        if any(k in F for k in ("fluorescence", "tds_analytic", "compton")):
+            kw_dyn.setdefault("target_phase_step", 0.03)     # shared pass 1: -dphi^2/6 excitation bias
+        kw_kin = {k: v for k, v in kwargs.items() if k in kin_keys}
+        own = not isinstance(pass1_cache, dict)
+        cache = pass1_cache if isinstance(pass1_cache, dict) else {}
+        info = {}
+        try:
+            psi = None
+            if not include_elastic:
+                Ny_, Nz_ = detector.shape
+                elastic = np.zeros((Nz_, Ny_))
+            elif "thermal" in F:
+                th = dict(F["thermal"])
+                if kin:
+                    seeds = th.get("seeds") or [int(sample.temp_params[3] or 0) + i
+                                                for i in range(int(th.get("n_snapshots", 8)))]
+                    tp = list(sample.temp_params)
+                    acc = None
+                    try:
+                        for s in seeds:
+                            sample.temp_params = [tp[0], tp[1], tp[2], s]
+                            I = np.abs(self.atomic_scattering_kinematic(sample, detector, stage,
+                                                                        **kw_kin)) ** 2
+                            acc = I if acc is None else acc + I
+                    finally:
+                        sample.temp_params = tp
+                    elastic = acc / len(seeds)
+                else:
+                    out = self.atomic_scattering_dynamical_thermal(sample, detector, stage, **th, **kw_dyn)
+                    elastic = out["I_mean"]
+                    info["thermal"] = {k: out[k] for k in ("I_coherent", "I_diffuse", "seeds", "msd_A2")}
+            else:
+                if kin:
+                    psi = self.atomic_scattering_kinematic(sample, detector, stage, **kw_kin)
+                else:
+                    psi = self.atomic_scattering_dynamical(sample, detector, stage, pass1_cache=cache,
+                                                           **kw_dyn)
+                elastic = np.abs(psi).astype(np.float64) ** 2
+            layers = {}
+            if any(k in F for k in ("fluorescence", "tds_analytic", "compton")):
+                kw1 = dict(kw_dyn)
+                if kin:
+                    kw1["M"] = 1
+                if "env_store" not in cache:
+                    self._pass1_context(sample, detector, stage, cache, "auto", kw1)
+                if "fluorescence" in F:
+                    fl = self.atomic_fluorescence(sample, detector, stage, pass1_cache=cache,
+                                                  **F["fluorescence"])
+                    info["fluorescence"] = fl.pop("info")
+                    layers["fluorescence"] = sum(fl.values())
+                    info["fluorescence_lines"] = fl
+                if "tds_analytic" in F:
+                    inf = {}
+                    layers["tds_analytic"] = self.scattering_tds_analytic(
+                        sample, detector, stage, pass1_cache=cache, info=inf, **F["tds_analytic"])
+                    info["tds_analytic"] = inf
+                if "compton" in F:
+                    inf = {}
+                    layers["compton"] = self.scattering_compton(
+                        sample, detector, stage, pass1_cache=cache, info=inf, **F["compton"])
+                    info["compton"] = inf
+            total = elastic + sum(layers.values()) if layers else elastic.copy()
+            return {"elastic": elastic, "psi": psi, "layers": layers, "total": total,
+                    "features": dict(F), "info": info}
+        finally:
+            self._features = saved
+            if own:
+                self.release_pass1_cache(cache)
+
     def atomic_scattering_dynamical(self, sample, detector, stage,
                                     crystal=None,
                                     M=1,
@@ -4084,7 +6538,13 @@ class beam(logging):
                                     obliquity_correction=True,
                                     walk_pixels_per_slice=1.0,
                                     spectral_taper=0.75,
-                                    diagnostics=None):
+                                    diagnostics=None,
+                                    outgoing=None,
+                                    diffuse_absorption=None,
+                                    debye_waller_sigma2=None,
+                                    pass1_cache=None,
+                                    pass1_only=False,
+                                    extend_beams=None):
         """
         Atomistic dynamical X-ray scattering via voxelized multi-beam
         multislice with per-atom Lippmann-Schwinger rescattering.
@@ -4210,6 +6670,37 @@ class beam(logging):
                 carries store_all=True on entry, envelopes (per-slice list
                 of the M arrays); store_chi=True on entry also keeps
                 chi_maps.  Default None.
+            outgoing (dict or None): Outgoing distorted wave.  Each atom's
+                emission is weighted by the exit factor t exp(i kappa d) of
+                the averaged crystal along the pixel direction (refraction,
+                absorption and surface transmission of the scattered wave on
+                its way out), and channels within the forward band of the
+                pixel direction are skipped.  With ``kossel`` (list of g'
+                vectors, 1/A, lab), pixels outside the beams' forward bands
+                also get the two-beam outgoing wave through g' (Kossel /
+                Kikuchi lines of the diffuse scattering).  Keys and the
+                far-field assumption: ``_outgoing_wave_tables``.  None (default)
+                keeps the free-space emission.
+            diffuse_absorption (None, float, "auto" or dict): Absorption of
+                the coherent beams by the first-order diffuse scattering of
+                the sub-grid disorder, added to Im chi_0 of every beam before
+                the multislice (``_diffuse_absorption_maps``).  A float is a
+                uniform mu in 1/A.  Default None.
+            debye_waller_sigma2 (float or None): Mean-square displacement per
+                component (A^2) of an averaged (thermal) crystal; every chi map
+                (a, b) is scaled by exp(-2 pi^2 |g_a - g_b|^2 sigma2).  For
+                pass 1 on static positions.  Default None.
+            pass1_cache (dict or None): An empty dict is filled with the
+                pass-1 state (envelope store, slicing, beams, chi_0 of the
+                outgoing wave); a filled one skips the maps and the
+                multislice, so frozen-phonon snapshots share one pass 1.
+                Release the store with ``release_pass1_cache``.
+            pass1_only (bool): Stop after pass 1 (fills ``pass1_cache``) and
+                return None.
+            extend_beams (dict or None): Candidate reflections (g vectors or
+                crystals) whose kinematic amplitude over a column exceeds a
+                threshold are added to the beam set (strongly scattering
+                regions, e.g. twins); see ``_extend_beam_set``.  Default None.
 
         Beam-grid pitch for M > 1: the chi_g maps are deposited with the
         analytic per-atom phase, so they are envelope quantities and the
@@ -4242,10 +6733,26 @@ class beam(logging):
         two_pi = 2.0 * np.pi
         lam_A = float(self._wavelength) * 1e10
         kA = two_pi / lam_A   # 1/Angstrom
+        # add-ons switched on with set_features, for arguments left at None
+        F = self.get_features()
+        if outgoing is None and ("outgoing" in F or "kossel" in F):
+            outgoing = dict(F.get("outgoing") or {})
+            if "kossel" in F:
+                outgoing.setdefault("kossel", F["kossel"])
+        if diffuse_absorption is None:
+            diffuse_absorption = F.get("diffuse_absorption")
+        if debye_waller_sigma2 is None:
+            debye_waller_sigma2 = F.get("debye_waller_sigma2")
+        if extend_beams is None:
+            extend_beams = F.get("extend_beams")
         abs_m = float(absorption_multiplier)
 
         # ---------------- 1. Depth bounds ----------------------------------
-        s_min_A, s_max_A = self._compute_global_depth_bounds(sample, stage)
+        cache_hit = isinstance(pass1_cache, dict) and ("env_store" in pass1_cache)
+        if cache_hit:
+            s_min_A, s_max_A = pass1_cache["depth_bounds"]
+        else:
+            s_min_A, s_max_A = self._compute_global_depth_bounds(sample, stage)
         thickness_A = float(max(0.0, s_max_A - s_min_A))
         periodic = bool(periodic_transverse)
         diag = diagnostics if isinstance(diagnostics, dict) else None
@@ -4271,6 +6778,15 @@ class beam(logging):
                 "excitation_error": 0.0,
                 "cos_theta": 1.0,
             }]
+        if cache_hit:
+            beam_info = pass1_cache["beam_info"]
+        elif extend_beams:
+            beam_info, ext_info = self._extend_beam_set(
+                sample, stage, beam_info, s_min_A, s_max_A, periodic, kernel_radius,
+                extend_beams)
+            if diag is not None:
+                diag["extend_beams"] = ext_info
+        M = len(beam_info)
 
         # Per-beam geometry along the multislice axis (= beam axis k_hat):
         #   obliquity  1/cos(theta_m)      Takagi-Taupin path per slice
@@ -4363,7 +6879,10 @@ class beam(logging):
         legacy_m1 = (M == 1) and not periodic
         delta_list_cached = None
         beta_list_cached = None
-        if thickness_A <= 0.0:
+        if cache_hit:
+            n_final = int(pass1_cache["n_final"])
+            edges_A = pass1_cache["edges_A"]
+        elif thickness_A <= 0.0:
             n_final = 1
             edges_A = np.array([0.0, 1.0], dtype=np.float32)
         elif n_slices is not None:
@@ -4438,7 +6957,10 @@ class beam(logging):
         #      2*pi/lambda * dz_A: the (1/pi) in the chi prefactor (Eq. 7)
         #      pairs with the (pi) in the transmission propagator, and 2*pi
         #      doubles the Pendellosung frequency.
-        if legacy_m1:
+        if cache_hit:
+            chi_maps = None
+            transmission_k_A = float(pass1_cache["transmission_k_A"])
+        elif legacy_m1:
             transmission_k_A = float(kA)
             if thickness_A > 0.0:
                 if delta_list_cached is None or beta_list_cached is None:
@@ -4483,6 +7005,36 @@ class beam(logging):
                         chi_maps[(a, b)] = [np.zeros((NyB, NzB), dtype=np.complex64)
                                             for _ in range(n_final)]
 
+        # ---------------- 3b. Averaged-crystal corrections -----------------
+        # Static Debye-Waller factor of an averaged (thermal) crystal, and the
+        # absorption of every beam by its own first-order diffuse scattering
+        # (Im chi_0 += mu / k; the M = 1 column maps hold chi_0 dz / 2).
+        da_info = None
+        if not cache_hit and thickness_A > 0.0:
+            if debye_waller_sigma2 is not None and M > 1:
+                s2 = float(debye_waller_sigma2)
+                for (a, b) in list(chi_maps.keys()):
+                    dg = (np.asarray(beam_info[a]["G"], np.float64)
+                          - np.asarray(beam_info[b]["G"], np.float64))
+                    fac = np.float32(np.exp(-2.0 * np.pi ** 2 * float(dg @ dg) * s2))
+                    if fac != 1.0:
+                        chi_maps[(a, b)] = [m * fac for m in chi_maps[(a, b)]]
+            if diffuse_absorption is not None and diffuse_absorption is not False:
+                mu_maps, da_info = self._diffuse_absorption_maps(
+                    sample, stage, edges_A, beam_info, periodic, diffuse_absorption,
+                    polarization=bool(apply_polarization))
+                dz_sl = np.diff(np.asarray(edges_A, dtype=np.float64))
+                for key in chi_maps:
+                    if key[0] != key[1]:
+                        continue
+                    for k_sl in range(n_final):
+                        add = mu_maps[k_sl] * ((dz_sl[k_sl] / (2.0 * kA)) if legacy_m1 else (1.0 / kA))
+                        chi_maps[key][k_sl] = (chi_maps[key][k_sl] + 1j * add).astype(np.complex64)
+                if diag is not None:
+                    diag["diffuse_absorption"] = da_info
+                self._log("verbose",
+                          f"[beam] diffuse absorption: mean mu = {da_info['mu_mean_perA'] * 1e8:.2f} 1/cm")
+
         if diag is not None:
             diag.update({
                 "n_slices": int(n_final),
@@ -4502,18 +7054,34 @@ class beam(logging):
         # The slice fields are stored at every slice boundary (slices x grid,
         # independent of the atom count); the atoms are streamed against them
         # in pass 2 below.  No per-atom state for the whole sample is held.
-        env_store, env_path = self._run_multislice_store(
-            chi_maps, beam_info, transmission_k_A, dz_A, n_final,
-            NyB, NzB, M, thickness_A,
-            apply_propagation=apply_propagation,
-            slice_iter_reverse=False,
-            initial_envelope=None,
-            obliquity=obliquity,
-            periodic=periodic,
-            dc_phase=dc_phase,
-            record=diag,
-            spectral_taper=spectral_taper,
-        )
+        keep_store = isinstance(pass1_cache, dict)
+        if cache_hit:
+            env_store, env_path = pass1_cache["env_store"], None
+            da_info = pass1_cache.get("da_info")
+        else:
+            env_store, env_path = self._run_multislice_store(
+                chi_maps, beam_info, transmission_k_A, dz_A, n_final,
+                NyB, NzB, M, thickness_A,
+                apply_propagation=apply_propagation,
+                slice_iter_reverse=False,
+                initial_envelope=None,
+                obliquity=obliquity,
+                periodic=periodic,
+                dc_phase=dc_phase,
+                record=diag,
+                spectral_taper=spectral_taper,
+            )
+            if keep_store:
+                pass1_cache.update({
+                    "env_store": env_store, "env_path": env_path,
+                    "depth_bounds": (float(s_min_A), float(s_max_A)),
+                    "beam_info": beam_info, "n_final": int(n_final),
+                    "edges_A": edges_A, "transmission_k_A": float(transmission_k_A),
+                    "da_info": da_info, "periodic": periodic,
+                    "kernel_radius": kernel_radius})
+                env_path = None
+        if pass1_only:
+            return None
         env_store_R, env_path_R = None, None
 
         # ---------------- 5b. Reciprocal multislice (dynamical_mode="full") -
@@ -4528,6 +7096,8 @@ class beam(logging):
                 f"[atomic_scattering_dynamical] unknown dynamical_mode="
                 f"{dynamical_mode!r}; defaulting to 'forward_only'.")
             dyn_mode_str = "forward_only"
+        if dyn_mode_str == "full" and cache_hit:
+            raise ValueError("dynamical_mode='full' needs the chi maps; not with a filled pass1_cache")
         if dyn_mode_str == "full" and M > 1 and thickness_A > 0.0 and dz_A > 0.0:
             warnings.warn(
                 "[atomic_scattering_dynamical] dynamical_mode='full' is a "
@@ -4606,11 +7176,53 @@ class beam(logging):
         if not hasattr(self, "_global_use_series"):
             self._global_use_series = True
 
+        use_ow = outgoing is not None and outgoing is not False
+
+        # Outgoing-wave launch tables (constant across chunks), one copy per
+        # device.
+        ow_tab = None
+        ow_dev = {}
+        if use_ow:
+            ow_spec = dict(outgoing) if isinstance(outgoing, dict) else {}
+            if da_info is not None and "chi0" not in ow_spec:
+                ow_spec["chi0_add"] = 1j * float(da_info["mu_mean_perA"]) / kA
+            if cache_hit and "ow_chi0" in pass1_cache and "chi0" not in ow_spec:
+                ow_spec["chi0"] = pass1_cache["ow_chi0"]
+            ow_tab = self._outgoing_wave_tables(
+                sample, stage, detector, beam_info, periodic, s_min_A, s_max_A,
+                kernel_radius, ow_spec, chi_cache=(pass1_cache if keep_store else None))
+            if keep_store:
+                pass1_cache["ow_chi0"] = ow_tab["info"]["chi0"]
+            if diag is not None:
+                diag["outgoing"] = ow_tab["info"]
+            self._log("verbose",
+                      f"[beam] outgoing wave: chi0={ow_tab['info']['chi0']:.4e}, "
+                      f"{ow_tab['nf']} face pair(s), forward band "
+                      f"{ow_tab['info']['forward_band_perA']:.4f} 1/A, "
+                      f"{ow_tab['info']['n_branch']} Kossel pixels")
+        ow_kw = dict(out_wave=use_ow,
+                     ow_nf=(ow_tab["nf"] if use_ow else 1),
+                     ow_kossel=bool(use_ow and ow_tab["info"]["n_branch"] > 0))
         interaction_kernel = self.build_interaction_kernel(
             series_terms=self._series_terms,
             force_mode=("series" if self._global_use_series else "exact"),
             m_beams=M,
+            **ow_kw,
         )
+
+        def _ow_args():
+            if ow_tab is None:
+                return ()
+            dev = int(cp.cuda.runtime.getDevice())
+            if dev not in ow_dev:
+                ow_dev[dev] = (
+                    np.int32(ow_tab["nf"]),
+                    cp.asarray(ow_tab["face"].ravel()),
+                    cp.asarray(ow_tab["pixf"].ravel()),
+                    np.float32(ow_tab["qfw2"]),
+                    cp.asarray(ow_tab["pixb"].ravel()),
+                )
+            return ow_dev[dev]
 
         # Pack g vectors (1/Angstrom) -> 1/m for the kernel.  Tiny GPU array,
         # constant across all atoms, allocated once for the whole pass.
@@ -4848,7 +7460,7 @@ class beam(logging):
                         g_vecs_,
                         apply_origin_flag,
                         org_d[(c_start // _kernel_chunk) * 3:],
-                    )
+                    ) + _ow_args()
                 )
                 cp.cuda.stream.get_current_stream().synchronize()
                 del amp_M_slice
@@ -4904,6 +7516,7 @@ class beam(logging):
                     series_terms=self._series_terms,
                     force_mode=("series" if self._global_use_series else "exact"),
                     m_beams=M,
+                    **ow_kw,
                 )
                 _g_vecs_d = cp.asarray(g_vecs_host.ravel())
                 _xg = cp.asarray((mp[0, :].astype(np.float32) / 1e10))
