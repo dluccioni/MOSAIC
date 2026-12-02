@@ -3153,25 +3153,38 @@ class beam(logging):
         return beams
 
     def _auto_detect_beams(self, sample, stage, M_max=2,
-                           n_subsample=10000, fft_N=128):
+                           n_subsample=10000, fft_N=128, s_min=0.2):
         """
         Auto-detect Bragg reflections from atom positions without crystal info.
 
-        Computes a 3D FFT of the binned atomic density to find peaks in
-        reciprocal space, then selects those with the smallest excitation
-        error (closest to the Ewald sphere).  Falls back to M=1 if no
-        significant peaks are found (e.g. amorphous material).
+        A random subsample of the atoms is binned on an fft_N^3 grid spanning
+        the sample; FFT peaks are candidates.  A candidate is kept when the
+        exact lattice sum over the subsample confirms it, |S(g)|/n >= s_min,
+        with g refined on sub-bin stencils; aliases of reflections above the
+        grid's Nyquist frequency fail this test.  The confirmed reflections
+        with the smallest excitation error are selected.  Only 0.25/d_nn <=
+        |g| < the grid's Nyquist frequency is searched.  Without a confirmed reflection
+        (e.g. amorphous material) the forward beam alone is returned, with a
+        RuntimeWarning.
 
         Args:
             sample: Chunked sample object.
             stage: Stage object with rotation (3x3) and translation (3,).
             M_max (int): Maximum number of beams including the forward beam.
-            n_subsample (int): Maximum atoms to use for the FFT (random
-                subsample if the total exceeds this).
+            n_subsample (int): Maximum atoms used for the FFT and the sums.
             fft_N (int): Number of bins per dimension for the density grid.
+            s_min (float): Minimum |S(g)|/n of a confirmed reflection,
+                raised to twice the largest noise value expected over the
+                search, 2 sqrt(ln(27 fft_N^3) / n); a crystal gives 0.5-1.
 
         Returns:
             list[dict]: Same format as _auto_select_beams.
+
+        Raises:
+            ValueError: grid voxels exceed 0.35 of the nearest-neighbour
+                distance (Cu on 128^3: samples wider than ~100 A), so the
+                low-order reflections are not resolved; pass crystal= or
+                g_vectors= instead.
         """
         two_pi = 2.0 * np.pi
         lam_A = float(self._wavelength) * 1e10
@@ -3189,93 +3202,146 @@ class beam(logging):
             "cos_theta": 1.0,
         }
 
-        # Collect atom positions
-        positions = []
-        R = stage.rotation.astype(np.float64)
-        T = stage.translation.astype(np.float64)
-        for cid in range(1, int(sample.chunk_total or 0) + 1):
-            pos = sample.load_chunk_positions(cid, use_gpu=False).astype(np.float64)
-            if pos.size == 0:
-                continue
-            positions.append(pos @ R.T + T)
-
-        if not positions:
+        def forward_only(reason):
+            warnings.warn(f"[beam] beam auto-detection: {reason}; running with the forward beam only. "
+                          f"Pass crystal= or g_vectors= for a dynamical beam set.", RuntimeWarning)
             return [forward_beam]
 
-        all_pos = np.concatenate(positions, axis=0)
+        N = int(fft_N)
+        # Voxels up to 0.35 d_nn resolve reflections with d >= 0.7 d_nn
+        # (fcc 111/200, bcc 110, diamond 111/220/311); the grid spans the
+        # extent plus 5 % per side.
+        d_nn = self._estimate_nearest_neighbor_distance(sample) or 2.0
+        extent_max = 0.35 * d_nn * N / 1.1
 
-        # Subsample
+        R = stage.rotation.astype(np.float64)
+        T = stage.translation.astype(np.float64)
+        positions = []
+        lo = np.full(3, np.inf)
+        hi = np.full(3, -np.inf)
+        for cid in range(1, int(sample.chunk_total or 0) + 1):
+            pos = np.asarray(sample.load_chunk_positions(cid, use_gpu=False), dtype=np.float64)
+            if pos.size == 0:
+                continue
+            pos = pos @ R.T + T
+            lo = np.minimum(lo, pos.min(axis=0))
+            hi = np.maximum(hi, pos.max(axis=0))
+            if np.any(hi - lo > extent_max):
+                raise ValueError(
+                    f"[beam] beam auto-detection cannot resolve the lattice: the sample spans more than "
+                    f"{extent_max:.0f} A, so a {N}^3 grid has voxels above 0.35 d_nn = {0.35 * d_nn:.2f} A "
+                    f"(d_nn = {d_nn:.2f} A). Pass crystal= or g_vectors= to atomic_scattering_dynamical.")
+            positions.append(pos)
+
+        if not positions:
+            return forward_only("the sample holds no atoms")
+
+        all_pos = np.concatenate(positions, axis=0)
         if len(all_pos) > n_subsample:
             rng = np.random.default_rng(42)
-            idx = rng.choice(len(all_pos), n_subsample, replace=False)
-            pos_sub = all_pos[idx]
+            pos_sub = all_pos[rng.choice(len(all_pos), n_subsample, replace=False)]
         else:
             pos_sub = all_pos
 
         # Bin atoms into a 3D density grid
-        pos_min = pos_sub.min(axis=0)
-        pos_max = pos_sub.max(axis=0)
-        extent = pos_max - pos_min
-        extent = np.maximum(extent, 1.0)
-
+        extent = np.maximum(hi - lo, 1.0)
         pad = 0.05 * extent
-        grid_min = pos_min - pad
+        grid_min = lo - pad
         grid_extent = extent + 2.0 * pad
-        N = int(fft_N)
 
-        # Fractional grid coordinates -> bin indices
         frac = (pos_sub - grid_min) / grid_extent  # 0..1
         ijk = np.clip((frac * N).astype(np.int64), 0, N - 1)
         density = np.zeros((N, N, N), dtype=np.float64)
         np.add.at(density, (ijk[:, 0], ijk[:, 1], ijk[:, 2]), 1.0)
 
-        # 3D FFT
-        F = np.fft.fftn(density)
-        F_mag = np.abs(F)
+        F_mag = np.abs(np.fft.fftn(density))
         F_mag[0, 0, 0] = 0.0  # remove DC
 
         # Reciprocal-space coordinates (1/Angstrom, crystallographic convention)
         dx = grid_extent / N  # real-space pixel size per axis
         freq = [np.fft.fftfreq(N, d=dx[i]) for i in range(3)]
 
-        # Find peaks above threshold
         threshold = 0.3 * F_mag.max()
         if threshold < 1e-12:
-            return [forward_beam]
+            return forward_only("the density grid is flat")
 
-        # Pre-compute squared-magnitude grid for accessibility filter
+        # |g| >= 0.25 / d_nn: the sample's shape transform around g = 0 is not a
+        # reflection; d up to 4 d_nn stays in (layered and superlattice cells).
+        g_min = 0.25 / d_nn
         GX, GY, GZ = np.meshgrid(freq[0], freq[1], freq[2], indexing='ij')
         G_phys_mag_sq = (two_pi ** 2) * (GX * GX + GY * GY + GZ * GZ)
         four_k_sq = (2.0 * k_mag) ** 2
 
-        peak_mask = (F_mag > threshold) & (G_phys_mag_sq > 0.01) & (G_phys_mag_sq < four_k_sq)
+        peak_mask = ((F_mag > threshold) & (G_phys_mag_sq > (two_pi * g_min) ** 2)
+                     & (G_phys_mag_sq < four_k_sq))
         peak_idx = np.argwhere(peak_mask)
-
         if len(peak_idx) == 0:
+            return forward_only("no FFT peak within reach of the beam")
+
+        # Peaks in order of excitation error at the bin centre.  An exact lattice
+        # sum over the subsample confirms each one, with g climbed on 3^3
+        # stencils of 1/3, 1/9 and 1/27 of the FFT bin.  The bin nearest a
+        # reflection lies within half a bin of it, so its |s| is within margin
+        # of the reflection's; the search stops once no untested peak can beat
+        # the selection, or after 512 peaks (a crystal confirms its near-Bragg
+        # reflections within the first few; noise never confirms).
+        g_bin = np.stack([freq[0][peak_idx[:, 0]], freq[1][peak_idx[:, 1]], freq[2][peak_idx[:, 2]]], axis=1)
+        k_bin = k0[None, :] + two_pi * g_bin
+        s_bin = np.abs(np.sum(k_bin * k_bin, axis=1) - k_mag ** 2) / (2.0 * k_mag)
+        pos_c = pos_sub - pos_sub.mean(axis=0)
+        # Random-phase sums have |S|/n ~ Rayleigh(1/sqrt(2n)); the largest of
+        # the ~27 N^3 values the search can visit stays below s_floor / 2.
+        s_floor = 2.0 * math.sqrt(math.log(27.0 * N ** 3) / len(pos_c))
+        s_min = max(float(s_min), s_floor)
+        bin_g = 1.0 / grid_extent
+        margin = 0.5 * two_pi * float(np.linalg.norm(bin_g))
+        offs = np.stack(np.meshgrid([-1.0, 0.0, 1.0], [-1.0, 0.0, 1.0], [-1.0, 0.0, 1.0],
+                                    indexing="ij"), axis=-1).reshape(-1, 3)
+        n_keep = max(0, int(M_max) - 1)
+        if n_keep == 0:
             return [forward_beam]
-
-        # Build candidates with excitation error
         candidates = []
-        for ix, iy, iz in peak_idx:
-            g_cryst = np.array([freq[0][ix], freq[1][iy], freq[2][iz]],
-                               dtype=np.float64)
-            g_phys = two_pi * g_cryst
-            k_g = k0 + g_phys
+        tested = 0
+        for i in np.argsort(s_bin)[:512]:
+            if len(candidates) >= n_keep and s_bin[i] - margin > candidates[n_keep - 1][3]:
+                break
+            tested += 1
+            ix, iy, iz = (int(v) for v in peak_idx[i])
+            g_cryst = g_bin[i].astype(np.float64)
+            S = 0.0
+            for step in (bin_g / 3.0, bin_g / 9.0, bin_g / 27.0):
+                for _ in range(4):       # climb until the stencil centre (13) is the maximum
+                    gs = g_cryst[None, :] + offs * step[None, :]
+                    S_all = np.abs(np.exp(-1j * two_pi * (pos_c @ gs.T)).mean(axis=0))
+                    j = int(np.argmax(S_all))
+                    g_cryst, S = gs[j], float(S_all[j])
+                    if j == 13:
+                        break
+            if S < s_min or np.linalg.norm(g_cryst) < g_min:
+                continue
+            # Neighbouring bins of one reflection: keep the larger lattice sum.
+            dup = [n for n, c in enumerate(candidates) if np.all(np.abs(g_cryst - c[0]) < 0.5 * bin_g)]
+            if dup:
+                if S <= candidates[dup[0]][4]:
+                    continue
+                del candidates[dup[0]]
+            k_g = k0 + two_pi * g_cryst
             s_g = (np.dot(k_g, k_g) - k_mag ** 2) / (2.0 * k_mag)
-            candidates.append({
-                "hkl": (int(ix), int(iy), int(iz)),
-                "G": g_cryst.astype(np.float32),
-                "k_vec": k_g.astype(np.float32),
-                "excitation_error": float(abs(s_g)),
-            })
+            candidates.append((g_cryst, (ix, iy, iz), k_g, float(abs(s_g)), S))
+            candidates.sort(key=lambda c: c[3])
 
-        candidates.sort(key=lambda c: c["excitation_error"])
+        if not candidates:
+            return forward_only(f"none of {tested} FFT peaks is confirmed by an exact lattice sum "
+                                f"(|S|/n < {s_min:g})")
 
         beams = [forward_beam]
-        for c in candidates:
-            if len(beams) >= M_max:
-                break
-            beams.append(c)
+        for g_cryst, hkl, k_g, s_abs, _ in candidates[:n_keep]:
+            beams.append({
+                "hkl": hkl,
+                "G": g_cryst.astype(np.float32),
+                "k_vec": k_g.astype(np.float32),
+                "excitation_error": s_abs,
+            })
         for bd in beams:
             kv = np.asarray(bd["k_vec"], dtype=np.float64)
             kn = float(np.linalg.norm(kv))
@@ -3283,6 +3349,10 @@ class beam(logging):
                 bd["cos_theta"] = float(np.clip(np.dot(kv / kn, k_hat), -1.0, 1.0))
             else:
                 bd["cos_theta"] = 1.0
+        self._log("normal",
+                  f"[beam] auto-detected {len(beams) - 1} reflection(s): {len(candidates)} confirmed of "
+                  f"{tested} tested ({len(peak_idx)} FFT peaks), {g_min:.2f} <= |g| < "
+                  f"{float(np.min(0.5 / dx)):.2f} 1/A searched on a {N}^3 grid over {float(np.max(extent)):.0f} A")
         return beams
 
     @staticmethod
@@ -7529,18 +7599,12 @@ void fluor_depth_sum(const int nd, const int nb,
                 del _dfield_gpu, _xg, _yg, _zg, _g_vecs_d
                 cp.get_default_memory_pool().free_all_blocks()
 
-            threads = []
-            for gid in range(n_gpus_use):
-                t = threading.Thread(target=_ls_worker, args=(gid, shards[gid], gid))
-                t.start()
-                threads.append(t)
-            for t in threads:
-                t.join()
+            self._run_gpu_workers([(gid, _ls_worker, (gid, shards[gid], gid)) for gid in range(n_gpus_use)],
+                                  "dynamical pass 2")
 
             final_result = np.zeros((Nz, Ny), dtype=np.complex64)
             for pr in partial_results:
-                if pr is not None:
-                    final_result += pr
+                final_result += pr
             del dfield_gpu, xg, yg, zg, g_vecs_d
             cp.get_default_memory_pool().free_all_blocks()
             _release_stores()
@@ -8055,6 +8119,8 @@ void fluor_depth_sum(const int nd, const int nb,
             except Exception:
                 np.savez(path, ein=np.asarray(arr_view, dtype=np.complex64))
 
+        savers = {}
+
         def gpu_worker(dev_id, my_chunks):
             if not my_chunks:
                 return
@@ -8082,6 +8148,7 @@ void fluor_depth_sum(const int nd, const int nb,
 
             from concurrent.futures import ThreadPoolExecutor, as_completed
             saver = ThreadPoolExecutor(max_workers=save_threads)
+            savers[dev_id] = saver
             save_futs = []
 
             # Wait for the slot's copy-back, then hand the buffer to the saver.
@@ -8177,14 +8244,18 @@ void fluor_depth_sum(const int nd, const int nb,
             cp.get_default_memory_pool().free_all_blocks()
             gc.collect()
 
-        # One worker thread per GPU.
-        threads = []
-        for dev_id in range(n_gpus):
-            t = threading.Thread(target=gpu_worker, args=(dev_id, shards[dev_id]))
-            t.start()
-            threads.append(t)
-        for t in threads:
-            t.join()
+        # A failed worker's saver finishes its queued writes before a rerun
+        # rewrites the same chunk files.
+        def guarded_worker(dev_id, my_chunks):
+            try:
+                gpu_worker(dev_id, my_chunks)
+            finally:
+                saver = savers.pop(dev_id, None)
+                if saver is not None:
+                    saver.shutdown(wait=True)
+
+        self._run_gpu_workers([(devices[dev_id], guarded_worker, (dev_id, shards[dev_id]))
+                               for dev_id in range(n_gpus)], "Ein precompute")
         cp.get_default_memory_pool().free_all_blocks()
 
         return cache_dir, key_hash
@@ -9002,6 +9073,51 @@ void fluor_depth_sum(const int nd, const int nb,
             cp.get_default_pinned_memory_pool().free_all_blocks()
         except Exception:
             pass
+
+    def _run_gpu_workers(self, jobs, label):
+        """
+        Run jobs = [(device_id, fn, args), ...], one thread each.  A job that
+        raises reruns once after its device memory is released (RuntimeWarning);
+        a second failure raises RuntimeError.  fn rebuilds its outputs from
+        scratch, so a rerun replaces any partial result.
+        """
+        errors = [None] * len(jobs)
+
+        def run(i):
+            _, fn, args = jobs[i]
+            try:
+                fn(*args)
+            except Exception as exc:
+                tb = traceback.extract_tb(exc.__traceback__)
+                where = f"{os.path.basename(tb[-1].filename)}:{tb[-1].lineno} in {tb[-1].name}" if tb else "?"
+                errors[i] = (self._detach_traceback(exc), where)
+
+        def launch(idx):
+            threads = []
+            for i in idx:
+                errors[i] = None
+                t = threading.Thread(target=run, args=(i,))
+                t.start()
+                threads.append(t)
+            for t in threads:
+                t.join()
+            return [i for i in idx if errors[i] is not None]
+
+        failed = launch(range(len(jobs)))
+        if failed:
+            for i in failed:
+                err, where = errors[i]
+                warnings.warn(f"[beam] {label}: GPU worker {i} (device {jobs[i][0]}) failed at {where}: "
+                              f"{type(err).__name__}: {err}; retrying once", RuntimeWarning)
+                self._release_device_memory(jobs[i][0])
+            failed = launch(failed)
+        if failed:
+            for i in failed:
+                self._release_device_memory(jobs[i][0])
+            i = failed[0]
+            err, where = errors[i]
+            raise RuntimeError(f"[beam] {label}: GPU worker {i} (device {jobs[i][0]}) failed twice, last at "
+                               f"{where}: {type(err).__name__}: {err}") from err
 
     def interact_beam_gpu(
         self,
@@ -10483,24 +10599,18 @@ void fluor_depth_sum(const int nd, const int nb,
             partial[out_idx] = A_gpu.get()
             cp.get_default_memory_pool().free_all_blocks()
 
-        # Launch workers
-        import threading
-        threads = []
+        jobs = []
         start = 1
         for gid in range(n_gpus):
             n_chunk = chunks_per_gpu + (1 if gid < remainder else 0)
-            end = start + n_chunk
-            t = threading.Thread(target=worker, args=(gid, range(start, end), gid))
-            t.start(); threads.append(t)
-            start = end
-        for t in threads:
-            t.join()
+            jobs.append((gid, worker, (gid, range(start, start + n_chunk), gid)))
+            start += n_chunk
+        self._run_gpu_workers(jobs, "column transmission map")
 
         # Combine multiplicatively (independent chunk products)
         A_total = np.ones((NyB, NzB), np.complex64)
         for p in partial:
-            if p is not None:
-                A_total *= p
+            A_total *= p
         return A_total
     
     def atomic_transmission(self, sample, detector, stage,
