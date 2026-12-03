@@ -1451,7 +1451,8 @@ class beam(logging):
         # set by the ~nm chunk radius and cannot miss; without them it is set
         # by the sample radius, so run dispatch's test once here rather than
         # letting it decline mid-way through the sub-chunks.
-        if not use_local_origins(radius, R0_min):
+        forced_origin = getattr(self, "_use_chunk_origins", None)
+        if not (use_local_origins(radius, R0_min) if forced_origin is None else bool(forced_origin)):
             nser, ser_err = series_order(radius, R0_min, tol, float(k_global))
             if ser_err > max(tol, tol_user):
                 self._log("verbose",
@@ -1512,7 +1513,8 @@ class beam(logging):
                     chunk=chunk, tol_rad=tol, det_extent=det_extent,
                     tol_f0=tol_f0, phasor_fp64=phasor_fp64, tol_decline=tol_user,
                     opts=kernel_opts, acc=acc,
-                    pol_vec=(beam._polarization_state(self) if polarization else None))
+                    pol_vec=(beam._polarization_state(self) if polarization else None),
+                    origin=forced_origin, tune=bool(getattr(self, "_fast_autotune", True)))
             except cp.cuda.memory.OutOfMemoryError as exc:
                 cp.cuda.Device().synchronize()
                 acc[...] = snap
@@ -1529,6 +1531,93 @@ class beam(logging):
                 return False
             c0 = c1
         dfield_gpu += acc.astype(cp.complex64)
+        return True
+
+    def _fast_pass2_applicable(self, out_wave, analyser_kind):
+        """(ok, reason): whether the dynamical pass 2 can run on mosaic_fast_multi."""
+        if cp is None:
+            return False, "cupy unavailable"
+        if not getattr(self, "_fast_pass2", True):
+            return False, "fast_pass2 switched off"
+        if out_wave:
+            return False, "outgoing wave (exit factors and Kossel branch only in the general kernel)"
+        if int(analyser_kind) != 0:
+            return False, "analyser enabled"
+        if not getattr(self, "_global_use_series", True):
+            return False, "exact (non-series) distance mode"
+        return True, ""
+
+    def _fast_pass2_chunk(self, tbl, amps_g, G_A, k_global, xg, yg, zg, dfield, Ny, Nz,
+                          remove_forward, polarization, decay, R0_min, tables, dirs=None,
+                          info=None, batch=2_000_000):
+        """
+        Pass 2 of one chunk on mosaic_fast_multi.
+
+        With lattice_prepass the channel amplitudes become A_m = E_m exp(2 pi
+        i g_m . r) here, in float64 from the table positions and the G that
+        pass 1 deposited (the general kernel forms the phase from G rounded
+        to float32 in 1/m).  Channel carriers k_m = k x_hat + 2 pi g_m as in
+        the general kernel.  Launches are sized to the device's time cap and
+        meet in a float64 field.
+
+        Returns:
+            bool: True if done; False (nothing written) when the kernel
+            declines (|p - r| series above the phase tolerance).
+        """
+        db_f0, f0_zero_lookup, anom_lookup = tables
+        N = int(tbl["N_total"])
+        M = int(amps_g.shape[1])
+        G = np.asarray(G_A, np.float64).reshape(M, 3)
+        prepass = bool(getattr(self, "_fast_prepass", True))
+        A = amps_g
+        if prepass and np.any(G != 0.0):
+            A = cp.empty((N, M), dtype=cp.complex64)
+            Gt = cp.asarray(G.T)
+            for a0 in range(0, N, int(batch)):
+                r = cp.asarray(tbl["all_pos"][a0:a0 + int(batch)], dtype=cp.float64)
+                A[a0:a0 + int(batch)] = (amps_g[a0:a0 + int(batch)].astype(cp.complex128)
+                                         * cp.exp(2j * np.pi * (r @ Gt))).astype(cp.complex64)
+                del r
+        g_m = G * 1e10
+        km = np.array([float(k_global), 0.0, 0.0])[None, :] + 2.0 * np.pi * g_m
+        chan = np.zeros((M, 8))
+        chan[:, 0:3] = km
+        chan[:, 3] = 1.0 / np.linalg.norm(km, axis=1)
+        chan[:, 4:7] = g_m
+        pos_m_g = cp.asarray((np.asarray(tbl["all_pos"]) / 1e10).astype(np.float32))
+        code, names = self._species_codes(tbl["all_spc"])
+        wk, f0z, anom = self._species_rows(names, db_f0, f0_zero_lookup, anom_lookup)
+        chunk = int(getattr(self, "_kernel_chunk_size", 128))
+        tol_user = float(getattr(self, "_phase_tol_rad", 1e-3))
+        tol = min(float(getattr(self, "_kernel_phase_tol_rad", 1e-6)), tol_user)
+        opts = {"factor": bool(getattr(self, "_fast_chunk_factor", True)), "prepass": prepass,
+                "acc_mode": int((getattr(self, "_kernel_opts", None) or {}).get("acc_mode", DEFAULT_OPTS["acc_mode"]))}
+        pol_vec = beam._polarization_state(self) if polarization else None
+        if dirs is None:
+            dirs = sample_directions(xg, yg, zg)
+        timer = hardware.launch_timer("fast_multi")
+        acc = cp.zeros(dfield.shape, cp.complex128)
+        c0 = 0
+        while c0 < N:
+            step = N - c0
+            t_atoms = timer.atoms(Ny * Nz, chunk)
+            if t_atoms is not None:
+                step = max(chunk, min(step, t_atoms))
+            c1 = min(N, c0 + step)
+            ok = dispatch_multi(pos_m_g[c0:c1], A[c0:c1], code[c0:c1], wk, f0z, anom, chan,
+                                xg, yg, zg, dfield, Ny, Nz, float(k_global),
+                                polarization=bool(polarization), pol_vec=pol_vec, decay=bool(decay),
+                                remove_forward=bool(remove_forward), chunk=chunk, tol_rad=tol,
+                                tol_decline=tol_user,
+                                tol_factor=float(getattr(self, "_kernel_factor_tol", 1e-6)),
+                                phasor_fp64=bool(getattr(self, "_kernel_phasor_fp64", True)),
+                                origin=getattr(self, "_use_chunk_origins", None),
+                                tune=bool(getattr(self, "_fast_autotune", True)), opts=opts,
+                                det_extent=(float(R0_min), 0.0, 0.0), acc=acc, dirs_sample=dirs, info=info)
+            if not ok:
+                return False
+            c0 = c1
+        dfield += acc.astype(cp.complex64)
         return True
 
     def _scatter_subchunk_size(self, M=1, resident_bytes=0, concurrency=1):
@@ -4120,6 +4209,8 @@ class beam(logging):
             return f0 + an
 
         key = self._chi_state_key(sample, stage, periodic)
+        if not getattr(self, "_chi_store_on", True):
+            cache = None
         store = cache.get("averaged_chi") if isinstance(cache, dict) else None
         if store is None or store["key"] != key:
             store = {"key": key, "counts": None, "sums": {}}
@@ -5089,6 +5180,50 @@ class beam(logging):
         if reverse:
             s_all = 1.0 - s_all
         starts = tbl["slice_starts"]
+        if getattr(self, "_envelope_blocks", True):
+            # Blocks of slices: one upload of their boundaries and one gather
+            # per beam for all their atoms (same arithmetic as the per-slice
+            # loop below); blocks hold <= 256 MB of boundaries.
+            starts = np.asarray(starts, dtype=np.int64)
+            n_fin = int(n_final)
+            per_bnd = int(M) * int(NyB) * int(NzB) * 8
+            blk = int(max(1, min(n_fin, (256 << 20) // max(per_bnd, 1) - 1)))
+            k_atom = np.repeat(np.arange(n_fin, dtype=np.int64), np.diff(starts[:n_fin + 1]))
+            NG = int(NyB) * int(NzB)
+            for k0 in range(0, n_fin, blk):
+                k1 = min(n_fin, k0 + blk)
+                a_i, b_i = int(starts[k0]), int(starts[k1])
+                if b_i <= a_i:
+                    continue
+                Ef = cp.asarray(store[k0:k1 + 1]).reshape(k1 + 1 - k0, int(M), NG)
+                ks = cp.asarray(k_atom[a_i:b_i] - k0)
+                bp, bn = (ks + 1, ks) if reverse else (ks, ks + 1)
+                iu, iv = iu_all[a_i:b_i], iv_all[a_i:b_i]
+                fu, fv, sf = fu_all[a_i:b_i], fv_all[a_i:b_i], s_all[a_i:b_i]
+                if periodic:
+                    iy0, iz0 = iu % NyB, iv % NzB
+                    iy1, iz1 = (iy0 + 1) % NyB, (iz0 + 1) % NzB
+                    in_grid = None
+                else:
+                    in_grid = ((iu >= 0) & (iu < NyB - 1) & (iv >= 0) & (iv < NzB - 1))
+                    iy0, iz0 = cp.clip(iu, 0, NyB - 2), cp.clip(iv, 0, NzB - 2)
+                    iy1, iz1 = iy0 + 1, iz0 + 1
+                w00 = (1.0 - fu) * (1.0 - fv)
+                w10 = fu * (1.0 - fv)
+                w01 = (1.0 - fu) * fv
+                w11 = fu * fv
+                c00, c10 = iy0 * NzB + iz0, iy1 * NzB + iz0
+                c01, c11 = iy0 * NzB + iz1, iy1 * NzB + iz1
+                for m_idx in range(M):
+                    Em = Ef[:, m_idx, :]
+                    v_prev = Em[bp, c00] * w00 + Em[bp, c10] * w10 + Em[bp, c01] * w01 + Em[bp, c11] * w11
+                    v_new = Em[bn, c00] * w00 + Em[bn, c10] * w10 + Em[bn, c01] * w01 + Em[bn, c11] * w11
+                    v = v_prev + sf * (v_new - v_prev)
+                    if in_grid is not None:
+                        v = cp.where(in_grid, v, 0.0)
+                    amps[a_i:b_i, m_idx] = v.astype(cp.complex64)
+                del Ef, ks, bp, bn
+            return amps
         for k in range(int(n_final)):
             a_i, b_i = int(starts[k]), int(starts[k + 1])
             if b_i <= a_i:
@@ -6022,6 +6157,8 @@ class beam(logging):
         if doms is not None and not isinstance(doms, str):
             return {"families": self._crystal_families(stage, list(doms)), "domains": [], "tiles": None,
                     "source": "crystals", "t_s": 0.0}
+        if not getattr(self, "_domain_memo_on", True):
+            return dict(self._discover_domains(sample, stage, sp), source="atoms")
         key = (id(sample), int(sample.chunk_total or 0), getattr(sample, "path", None),
                repr(getattr(sample, "temp_params", None)),
                np.asarray(stage.rotation, np.float64).tobytes(), np.asarray(stage.translation, np.float64).tobytes(),
@@ -7609,6 +7746,87 @@ void fluor_depth_sum(const int nd, const int nb,
                 rows.append(f"{k:20s} off")
         return "\n".join(rows)
 
+    # -------------------------------------------------------------------------
+    # Speed-up switches.  Each one has an exact (slower) alternative; the
+    # approximations they make are held below a tolerance that the planners
+    # check before every launch, falling back to the general kernel when they
+    # cannot meet it.
+    # -------------------------------------------------------------------------
+    #: name -> (default, description)
+    SPEEDUPS = {
+        "fast_kinematic": (True, "kinematic pass on the specialised kernel mosaic_fast (else the general kernel)"),
+        "fast_pass2": (True, "dynamical pass 2 on mosaic_fast_multi, any number of beams (else the general kernel)"),
+        "lattice_prepass": (True, "exp(2 pi i g.r) once per atom in float64 before the launch (else in the kernel, float32)"),
+        "chunk_factor": (True, "form factor x polarization once per (128-atom chunk, pixel), within tolerance (else per atom-pixel)"),
+        "fit_adaptive_degree": (True, "mosaic_fast: lowest polynomial degree of the f0 fit that meets tolerance"),
+        "fit_panel_hoist": (True, "mosaic_fast: fit panel chosen once per (chunk, pixel)"),
+        "fit_fused": (True, "mosaic_fast: f0 + f' + i f'' and sqrt(P) as one fitted polynomial pair"),
+        "local_origins": (None, "per-chunk origins for the |p - r| series: None automatic (R0 >= 1 mm), True, False"),
+        "distance_series": (True, "series for |p - r| about the origin (False: exact distance, general kernel only)"),
+        "autotune": (True, "fast kernels: measured register blocking and block shape (else the first spill-free one)"),
+        "domain_memo": (True, "adaptive beams: reuse the domain table of the same sample, stage and settings"),
+        "chi_store": (True, "averaged-crystal chi (Kossel, fluorescence): lattice sums kept in pass1_cache across "
+                            "lines, energies and layers"),
+        "envelope_blocks": (True, "pass 2: stored envelopes gathered at the atoms in blocks of slices (else one "
+                                  "slice at a time)"),
+    }
+    _SPEEDUP_ATTR = {"fast_kinematic": "_use_fast_kernel", "fast_pass2": "_fast_pass2",
+                     "lattice_prepass": "_fast_prepass", "chunk_factor": "_fast_chunk_factor",
+                     "local_origins": "_use_chunk_origins", "distance_series": "_global_use_series",
+                     "autotune": "_fast_autotune", "domain_memo": "_domain_memo_on",
+                     "chi_store": "_chi_store_on", "envelope_blocks": "_envelope_blocks"}
+    _SPEEDUP_FITOPT = {"fit_adaptive_degree": "adaptive_degree", "fit_panel_hoist": "panel_chunk",
+                       "fit_fused": "fused"}
+
+    def set_speedups(self, **kw):
+        """
+        Switch speed-ups on or off (see SPEEDUPS); None restores a default.
+        chunk_factor applies to both fast kernels.
+
+        Returns:
+            dict: every switch and its current value.
+        """
+        unknown = sorted(set(kw) - set(self.SPEEDUPS))
+        if unknown:
+            raise KeyError(f"unknown speed-ups {unknown}; known: {sorted(self.SPEEDUPS)}")
+        for name, v in kw.items():
+            default = self.SPEEDUPS[name][0]
+            if name == "local_origins":
+                self._use_chunk_origins = None if (v is None or v == "auto") else bool(v)
+                continue
+            v = default if v is None else bool(v)
+            if name in self._SPEEDUP_FITOPT or name == "chunk_factor":
+                opts = dict(DEFAULT_OPTS, **(getattr(self, "_kernel_opts", None) or {}))
+                opts[self._SPEEDUP_FITOPT.get(name, "factor")] = v
+                self._kernel_opts = opts
+            if name in self._SPEEDUP_ATTR:
+                setattr(self, self._SPEEDUP_ATTR[name], v)
+        return self.get_speedups()
+
+    def get_speedups(self):
+        """Every speed-up switch and its current value."""
+        opts = dict(DEFAULT_OPTS, **(getattr(self, "_kernel_opts", None) or {}))
+        out = {}
+        for name, (default, _) in self.SPEEDUPS.items():
+            if name in self._SPEEDUP_FITOPT:
+                out[name] = bool(opts[self._SPEEDUP_FITOPT[name]])
+            elif name == "local_origins":
+                out[name] = getattr(self, "_use_chunk_origins", None)
+            else:
+                v = getattr(self, self._SPEEDUP_ATTR[name], default)
+                out[name] = default if v is None else bool(v)
+        return out
+
+    def reset_speedups(self):
+        """Every speed-up back to its default."""
+        return self.set_speedups(**{k: None for k in self.SPEEDUPS})
+
+    def speedups_summary(self):
+        """One line per speed-up: on, off or auto, and what it does."""
+        cur = self.get_speedups()
+        return "\n".join(f"{k:20s} {('auto' if cur[k] is None else ('on' if cur[k] else 'off')):5s} {d}"
+                         for k, (_, d) in self.SPEEDUPS.items())
+
     def simulate(self, sample, detector, stage, kernel="dynamical", features=None, pass1_cache=None,
                  include_elastic=True, **kwargs):
         """
@@ -7917,6 +8135,11 @@ void fluor_depth_sum(const int nd, const int nb,
                 loop over pass 1 (``_adaptive_dynamical``; settings
                 ADAPTIVE_DEFAULTS).  M, crystal and extend_beams are ignored;
                 g_vectors seed the set.  Default None.
+
+        Pass 2 runs on mosaic_fast_multi (dispatch_multi) unless
+        set_speedups(fast_pass2=False), the outgoing wave or the analyser is
+        on, distance_series is off, or the |p - r| series cannot meet the
+        phase tolerance; then on the general kernel (diagnostics['pass2']).
 
         Beam-grid pitch for M > 1: the chi_g maps are deposited with the
         analytic per-atom phase, so they are envelope quantities and the
@@ -8551,6 +8774,19 @@ void fluor_depth_sum(const int nd, const int nb,
         # Smallest sample-to-pixel distance, used by the origin policy.
         _R0_min = float(cp.sqrt(xg * xg + yg * yg + zg * zg).min())
 
+        # Pass 2 on mosaic_fast_multi where it applies (set_speedups fast_pass2);
+        # a chunk it declines runs on the general kernel.
+        fast_p2, fast_why = self._fast_pass2_applicable(use_ow, analyser_kind_int)
+        G_beams = np.array([np.asarray(bd["G"], dtype=np.float64) for bd in beam_info]).reshape(M, 3)
+        fast_info = {}
+        fast_dirs = None
+        if fast_p2:
+            _mp = np.asarray(mp, dtype=np.float64)
+            _ix = np.unique(np.linspace(0, _mp.shape[1] - 1, min(_mp.shape[1], 2048)).astype(np.int64))
+            fast_dirs = (_mp[:, _ix] / np.maximum(np.linalg.norm(_mp[:, _ix], axis=0), 1e-300)).T
+        self._log("verbose", "[beam] dynamical pass 2: " + ("fast multi-beam kernel" if fast_p2
+                                                           else f"general kernel ({fast_why})"))
+
         # ---------------- 7. Pass 2: stream chunks -> sample -> LS kernel --
         # Per chunk: rebuild the FP32-robust atom table from disk, gather the
         # stored slice fields at the atom depths, launch the LS kernel, free.
@@ -8592,6 +8828,17 @@ void fluor_depth_sum(const int nd, const int nb,
             tbl, amps_g = got
             N_chunk = int(tbl["N_total"])
             if N_chunk == 0:
+                return
+            if fast_p2 and self._fast_pass2_chunk(
+                    tbl, amps_g, G_beams, k_in_x, xg_, yg_, zg_, dfield_, Ny, Nz, remove_forward,
+                    apply_polarization, spherical_decay, _R0_min, (db_f0, f0_zero_lookup, anom_lookup),
+                    dirs=fast_dirs, info=fast_info):
+                del amps_g, tbl
+                cp.get_default_memory_pool().free_all_blocks()
+                with progress_lock:
+                    progress["chunks"] += 1
+                    progress["atoms"] += N_chunk
+                    progress["fast"] = progress.get("fast", 0) + 1
                 return
             # ---- per-chunk local origins ------------------------------
             # Positions are Morton-sorted so that each CHUNK_SIZE block is
@@ -8695,6 +8942,12 @@ void fluor_depth_sum(const int nd, const int nb,
                 progress["chunks"] += 1
                 progress["atoms"] += N_chunk
 
+        def _record_pass2():
+            if diag is not None:
+                diag["pass2"] = dict(fast_info, kernel=("fast_multi" if progress.get("fast") else "general"),
+                                     chunks_fast=int(progress.get("fast", 0)), chunks=int(progress["chunks"]),
+                                     reason=fast_why)
+
         def _release_stores():
             nonlocal env_store, env_store_R
             env_store = None
@@ -8763,6 +9016,7 @@ void fluor_depth_sum(const int nd, const int nb,
             self._log("normal",
                       f"[beam] dynamical LS pass: {progress['chunks']} chunks, "
                       f"{progress['atoms']} atoms on {n_gpus_use} GPUs")
+            _record_pass2()
             if offset is not None:
                 final_result -= offset
             return final_result
@@ -8773,6 +9027,7 @@ void fluor_depth_sum(const int nd, const int nb,
         self._log("normal",
                   f"[beam] dynamical LS pass: {progress['chunks']} chunks, "
                   f"{progress['atoms']} atoms")
+        _record_pass2()
 
         final_result = dfield_gpu.reshape((Nz, Ny)).get()
 
@@ -13323,7 +13578,7 @@ def _f0_fn(p, k):
 def plan(wk_params, dotv_lo, dotv_hi, k, R0_min, sample_half_m,
          polarize=True, pol_rate=0.0, decay=True, remove_fwd=False,
          chunk=128, tol_rad=1e-6, tol_f0=1e-7, chunk_radius_m=None,
-         phasor_fp64=True, anom=0.0j, opts=None, pol_vec=None):
+         phasor_fp64=True, anom=0.0j, opts=None, pol_vec=None, origin=None):
     """Derive the compile-time constants from the problem and a phase budget.
 
     Every cost-against-accuracy tradeoff is decided here, from the geometry
@@ -13357,11 +13612,13 @@ def plan(wk_params, dotv_lo, dotv_hi, k, R0_min, sample_half_m,
             absolute per-pixel phase there is noise.  On by default; off
             reproduces the general kernel's convention exactly, as a
             like-for-like comparison against it requires.
+        origin (bool or None): per-chunk local origins; None decides by
+            :func:`use_local_origins`.
 
     Returns:
         tuple: (cfg dict for :func:`build`, fpoly float32 array, diagnostics).
     """
-    origin = use_local_origins(sample_half_m, R0_min)
+    origin = use_local_origins(sample_half_m, R0_min) if origin is None else bool(origin)
     # With local origins the series argument follows the chunk radius, not
     # the sample extent.  A 128-atom diamond chunk spans ~1 nm in a 30 um
     # sample: order 1 instead of 9.
@@ -13700,7 +13957,7 @@ def dispatch(pos_m_g, amp_g, species_code, wk_rows, f0z_rows, anom_rows,
              m_beams=1, analyser_kind=0, use_series=True,
              chunk=128, tol_rad=1e-6, tune=True, det_extent=None,
              tol_f0=1e-7, phasor_fp64=True, tol_decline=None, opts=None,
-             pol_vec=None, acc=None):
+             pol_vec=None, acc=None, origin=None):
     """Run one interaction pass on the fast path, or decline.
 
     ``tol_rad`` is the budget the series order is chosen against.
@@ -13724,6 +13981,8 @@ def dispatch(pos_m_g, amp_g, species_code, wk_rows, f0z_rows, anom_rows,
         det_extent (tuple): optional cached (R0_min, dotv_lo, dotv_hi).
         pol_vec (tuple or None): (p, ex, ey, ez) polarization state; see
             :func:`plan`.  None derives it from ``pol_rate``.
+        origin (bool or None): per-chunk local origins; None decides by
+            :func:`use_local_origins`.
 
     Returns:
         bool: True if the pass ran here.  False means nothing was written and
@@ -13747,7 +14006,7 @@ def dispatch(pos_m_g, amp_g, species_code, wk_rows, f0z_rows, anom_rows,
     # coordinate understates that by up to sqrt(3).
     half = float(cp.linalg.norm(pos_m_g, axis=1).max())
     dv_lo, dv_hi = fit_interval(dv_lo, dv_hi, half, R0_min)
-    origin = use_local_origins(half, R0_min)
+    origin = use_local_origins(half, R0_min) if origin is None else bool(origin)
 
     n_sm = cp.cuda.runtime.getDeviceProperties(
         cp.cuda.Device().id)["multiProcessorCount"]
@@ -13765,7 +14024,7 @@ def dispatch(pos_m_g, amp_g, species_code, wk_rows, f0z_rows, anom_rows,
             polarize=polarization, pol_rate=pol_rate, decay=decay,
             remove_fwd=remove_forward, chunk=chunk, tol_rad=tol_rad,
             chunk_radius_m=rad, tol_f0=tol_f0, phasor_fp64=phasor_fp64,
-            anom=complex(anom_rows[sid]), opts=opts, pol_vec=pol_vec)
+            anom=complex(anom_rows[sid]), opts=opts, pol_vec=pol_vec, origin=origin)
         limit = tol_rad if tol_decline is None else max(tol_rad, tol_decline)
         if diag["f0_rel_err"] > tol_f0 or diag["series_err_rad"] > limit:
             return False
@@ -13796,4 +14055,709 @@ def dispatch(pos_m_g, amp_g, species_code, wk_rows, f0z_rows, anom_rows,
         pix, unroll, bx, by = tuned
         _launch_filled(dict(cfg, pix=pix, unroll=unroll), st, bx, by, out,
                        chunk, n_sm, acc=acc)
+    return True
+
+
+# -----------------------------------------------------------------------------
+# Fast multi-beam kernel (dynamical pass 2, any number of channels)
+# -----------------------------------------------------------------------------
+#
+# psi(p) = r_e sum_j sum_m A_mj s_m(r_hat_jp) exp(i k (x_j + |p - r_j|)), with
+# A_mj = E_m(r_j) exp(2 pi i g_m . r_j) and s_m = (f0(Q_m) + f' - i f'') sqrt(P_m),
+# Q_m = |k r_hat - k_m|, the per-channel terms of the general kernel's M-channel
+# sum.  Speed-ups, each a compile-time switch:
+#   PREPASS  A_mj computed before the launch in float64 (else E_mj and
+#            exp(2 pi i g_m . r) in the kernel, float32, per atom and thread)
+#   FACTOR   s_m once per (chunk, pixel) at the chunk-origin direction, where
+#            plan_multi bounds its change across the chunk below tol_factor
+#            (else exact per atom-pixel: 5 exp and 2 sqrt per channel)
+# plus what mosaic_fast does: per-chunk origins, the |p - r| series, one sincos
+# per atom-pixel shared by all channels, register blocking (PIX), autotuning.
+
+_MULTI_KERNEL = r"""
+// sincos(2 pi g.d), g in 1/m (no 2 pi), d a small offset in m: exact products,
+// reduced to one cycle before __sincosf.
+__device__ __forceinline__ void sincos_2pi_gd(float gx, float gy, float gz,
+                                              float dx, float dy, float dz,
+                                              float& sn, float& cs)
+{
+    float hx, lx; two_prod(gx, dx, hx, lx);
+    float hy, ly; two_prod(gy, dy, hy, ly);
+    float hz, lz; two_prod(gz, dz, hz, lz);
+    float s1, e1; two_sum(hx, hy, s1, e1);
+    float s2, e2; two_sum(s1, hz, s2, e2);
+    const float lo = ((e1 + e2) + (lx + ly)) + lz;
+    const float q  = nearbyintf(s2 + lo);
+    const float fr = (s2 - q) + lo;
+    __sincosf(fmaf(fr, TWOPI_H, fr * TWOPI_L), &sn, &cs);
+}
+
+// (f0(Q_m) + f' - i f'') sqrt(P_m) of channel m toward the unit direction r:
+// Q_m = |k r - k_m|, P_m = (1-p)(1+c_m^2)/2 + p s2, c_m = r.k_m/|k_m|,
+// s2 = |e x r|^2.  Channel 0 drops f0(0) + f' - i f'' where Q_0 < qcut.
+// ch[m*8]: k_m (1/m), 1/|k_m|, g_m (1/m, no 2 pi), 0.  w: Waasmaier-Kirfel.
+__device__ __forceinline__ float2 chan_factor(const int m, const float rx, const float ry,
+                                              const float rz, const float s2, const float k,
+                                              const float* ch, const float* w,
+                                              const float anom_x, const float anom_y,
+                                              const float f0_zero, const float qcut,
+                                              const float pol_deg)
+{
+    const float kmx = ch[m*8+0], kmy = ch[m*8+1], kmz = ch[m*8+2];
+    const float qx = fmaf(k, rx, -kmx), qy = fmaf(k, ry, -kmy), qz = fmaf(k, rz, -kmz);
+    const float Q  = sqrtf(fmaf(qz, qz, fmaf(qy, qy, qx * qx)));
+    const float s  = 7.957747154594767e-12f * Q;          // Q / (4 pi) in 1/A
+    const float ss = s * s;
+    float f0 = w[5];
+    #pragma unroll
+    for (int i = 0; i < 5; ++i) f0 = fmaf(w[i], __expf(-w[6 + i] * ss), f0);
+    float sx = f0 + anom_x, sy = anom_y;
+#if REMOVE_FWD
+    if (m == 0 && Q < qcut) { sx -= (f0_zero + anom_x); sy -= anom_y; }
+#endif
+#if POLARIZE
+    const float cm = (kmx * rx + kmy * ry + kmz * rz) * ch[m*8+3];
+    float P = fmaf(0.5f * (1.0f - pol_deg), fmaf(cm, cm, 1.0f), pol_deg * s2);
+    P = fminf(1.0f, fmaxf(0.0f, P));
+    const float sc = sqrtf(P);
+    sx *= sc; sy *= sc;
+#endif
+    return make_float2(sx, sy);
+}
+
+extern "C" __global__ void mosaic_fast_multi(
+    const int    nAtoms,
+    const float  k_global,
+    const float* __restrict__ px,
+    const float* __restrict__ py,
+    const float* __restrict__ pz,
+    const float2* __restrict__ amp_in,     // (nAtoms, MB): A_mj (PREPASS) or E_mj
+    const float* __restrict__ chan,        // (MB, 8)
+    const float* __restrict__ wk,          // 11 Waasmaier-Kirfel coefficients
+    const float  anom_x,                   // f'
+    const float  anom_y,                   // -f''
+    const float  f0_zero,
+    const float  rE,
+    const float* __restrict__ xc,
+    const float* __restrict__ yc,
+    const float* __restrict__ zc,
+    const float2* __restrict__ phasor,     // exp(i k R0) per pixel (PHASOR_FP64)
+    float2* __restrict__ out,
+    const int    Ny,
+    const int    Nz,
+    const float* __restrict__ chunk_org,
+    const float2* __restrict__ chunk_lat,  // (nch, MB) exp(2 pi i g_m . r0) (PREPASS 0)
+    const int    chunks_per_slice,         // blockIdx.z selects an atom slice
+    const float  pol_deg,
+    const float  pol_ex, const float pol_ey, const float pol_ez)
+{
+    __shared__ float4 s_pos[CHUNK];
+    __shared__ float2 s_amp[CHUNK * MB];
+    __shared__ float  s_ch[MB * 8];
+    __shared__ float  s_wk[11];
+
+    const int nch_all = (nAtoms + CHUNK - 1) / CHUNK;
+    const int c_lo = blockIdx.z * chunks_per_slice;
+    const int c_hi = min(nch_all, c_lo + chunks_per_slice);
+    if (c_lo >= c_hi) return;                 // whole block: no barrier issue
+    out += (size_t)blockIdx.z * (size_t)Ny * (size_t)Nz;
+
+    const int tid  = threadIdx.y * blockDim.x + threadIdx.x;
+    const int nthr = blockDim.x * blockDim.y;
+    for (int t = tid; t < MB * 8; t += nthr) s_ch[t] = chan[t];
+    for (int t = tid; t < 11; t += nthr) s_wk[t] = wk[t];
+
+    const int ix  = blockIdx.x * blockDim.x + threadIdx.x;
+    const int iy0 = blockIdx.y * blockDim.y + threadIdx.y;
+    const int ystride = gridDim.y * blockDim.y;
+
+    int   pidx[PIX];
+    bool  vp[PIX];
+    float tx[PIX], ty[PIX], tz[PIX], sbv[PIX], cbv[PIX], qcut[PIX];
+#if ACC_MODE == 2
+    double2 acc[PIX];
+#else
+    float2 acc[PIX];
+  #if ACC_MODE == 1
+    float2 accc[PIX];
+  #endif
+#endif
+
+    #pragma unroll
+    for (int p = 0; p < PIX; ++p) {
+        const int iy = iy0 + p * ystride;
+        vp[p]   = (ix < Ny && iy < Nz);
+        pidx[p] = vp[p] ? (iy * Ny + ix) : 0;
+        tx[p] = xc[pidx[p]]; ty[p] = yc[pidx[p]]; tz[p] = zc[pidx[p]];
+        const float R0 = sqrtf(fmaf(tz[p],tz[p], fmaf(ty[p],ty[p], tx[p]*tx[p])));
+#if PHASOR_FP64
+        { const float2 e = phasor[pidx[p]]; cbv[p] = e.x; sbv[p] = e.y; }
+#else
+        sincos_k(k_global, R0, sbv[p], cbv[p]);
+#endif
+#if ACC_MODE == 2
+        acc[p] = make_double2(0.0, 0.0);
+#else
+        acc[p] = make_float2(0.0f, 0.0f);
+  #if ACC_MODE == 1
+        accc[p] = make_float2(0.0f, 0.0f);
+  #endif
+#endif
+        qcut[p] = 0.0f;
+#if REMOVE_FWD
+        {   // half-diagonal of the pixel in Q from both neighbours, as the
+            // general kernel's Q_cut
+            const int nr = (ix + 1 < Ny) ? (pidx[p] + 1) : ((ix > 0) ? (pidx[p] - 1) : pidx[p]);
+            const int nu = (iy + 1 < Nz) ? (pidx[p] + Ny) : ((iy > 0) ? (pidx[p] - Ny) : pidx[p]);
+            const float iR0 = (R0 > 0.0f) ? (1.0f / R0) : 0.0f;
+            const float ux = tx[p]*iR0, uy = ty[p]*iR0, uz = tz[p]*iR0;
+            float Qx, Qy;
+            {
+                const float rx = xc[nr], ry = yc[nr], rz = zc[nr];
+                const float Rr = sqrtf(fmaf(rz,rz, fmaf(ry,ry, rx*rx)));
+                const float ir = (Rr > 0.0f) ? (1.0f / Rr) : 0.0f;
+                float cd = fmaf(uz, rz*ir, fmaf(uy, ry*ir, ux*rx*ir));
+                cd = fminf(1.0f, fmaxf(-1.0f, cd));
+                Qx = k_global * sqrtf(fmaxf(0.0f, 2.0f*(1.0f - cd)));
+            }
+            {
+                const float rx = xc[nu], ry = yc[nu], rz = zc[nu];
+                const float Rr = sqrtf(fmaf(rz,rz, fmaf(ry,ry, rx*rx)));
+                const float ir = (Rr > 0.0f) ? (1.0f / Rr) : 0.0f;
+                float cd = fmaf(uz, rz*ir, fmaf(uy, ry*ir, ux*rx*ir));
+                cd = fminf(1.0f, fmaxf(-1.0f, cd));
+                Qy = k_global * sqrtf(fmaxf(0.0f, 2.0f*(1.0f - cd)));
+            }
+            qcut[p] = sqrtf(0.25f*Qx*Qx + 0.25f*Qy*Qy);
+        }
+#endif
+    }
+    __syncthreads();
+
+    for (int ci = c_lo; ci < c_hi; ++ci) {
+        const int base = ci * CHUNK;
+        for (int t = tid; t < CHUNK; t += nthr) {
+            const int a = base + t;               // list is padded to whole chunks
+            const float x = px[a], y = py[a], z = pz[a];
+            s_pos[t] = make_float4(x, y, z, fmaf(z,z, fmaf(y,y, x*x)));
+            #pragma unroll
+            for (int m = 0; m < MB; ++m) s_amp[t * MB + m] = amp_in[(size_t)a * MB + m];
+        }
+        __syncthreads();
+
+        float R0p[PIX], iR0p[PIX], upx[PIX], upy[PIX], upz[PIX], s0[PIX], c0[PIX];
+        float2 csum[PIX];
+#if FACTOR
+        float cfr[PIX][MB], cfi[PIX][MB];
+#elif POLARIZE
+        float cux[PIX], cuy[PIX], cuz[PIX];   // e x (pixel - chunk origin) / R0p
+#endif
+#if !PREPASS
+        float2 lat0[MB];
+        #pragma unroll
+        for (int m = 0; m < MB; ++m) lat0[m] = chunk_lat[(size_t)ci * MB + m];
+#endif
+#if USE_ORIGIN
+        const float ox = chunk_org[ci*3+0];
+        const float oy = chunk_org[ci*3+1];
+        const float oz = chunk_org[ci*3+2];
+#endif
+        #pragma unroll
+        for (int p = 0; p < PIX; ++p) {
+            csum[p] = make_float2(0.0f, 0.0f);
+#if USE_ORIGIN
+            // |r0|-sized quantities once per (chunk, pixel) in double-float,
+            // exact algebraic dR (as mosaic_fast)
+            float tt_h, tt_l; df_dot3(tx[p],ty[p],tz[p], tx[p],ty[p],tz[p], tt_h, tt_l);
+            const float R0h = sqrtf(tt_h), iR0h = 1.0f / R0h;
+            const float R0l = (fmaf(-R0h,R0h,tt_h) + tt_l) * (0.5f*iR0h);
+            float td_h, td_l; df_dot3(tx[p],ty[p],tz[p], ox,oy,oz, td_h, td_l);
+            float oo_h, oo_l; df_dot3(ox,oy,oz, ox,oy,oz, oo_h, oo_l);
+            float s_, e_;
+            two_sum(tt_h, -2.0f*td_h, s_, e_);
+            const float a_h = s_, a_l = e_ + (tt_l - 2.0f*td_l);
+            two_sum(a_h, oo_h, s_, e_);
+            const float w2h = s_, w2l = (e_ + a_l) + oo_l;
+            const float Rph = sqrtf(w2h), iRph = 1.0f / Rph;
+            const float Rpl = (fmaf(-Rph,Rph,w2h) + w2l) * (0.5f*iRph);
+            two_sum(oo_h, -2.0f*td_h, s_, e_);
+            const float nh = s_, nl = e_ + (oo_l - 2.0f*td_l);
+            two_sum(Rph, R0h, s_, e_);
+            const float dh = s_, dl = (e_ + Rpl) + R0l;
+            const float idn = 1.0f / dh;
+            const float dR_h = nh * idn;
+            const float dR_l = (fmaf(-dR_h,dh,nh) + (nl - dR_h*dl)) * idn;
+            float ph_h, ph_e; two_sum(ox, dR_h, ph_h, ph_e);
+            sincos_k_dd(k_global, ph_h, ph_e + dR_l, s0[p], c0[p]);
+            R0p[p] = Rph; iR0p[p] = iRph;
+            upx[p] = (tx[p]-ox)*iRph; upy[p] = (ty[p]-oy)*iRph; upz[p] = (tz[p]-oz)*iRph;
+#else
+            const float R0h = sqrtf(fmaf(tz[p],tz[p], fmaf(ty[p],ty[p], tx[p]*tx[p])));
+            const float iR0h = 1.0f / R0h;
+            R0p[p] = R0h; iR0p[p] = iR0h;
+            upx[p] = tx[p]*iR0h; upy[p] = ty[p]*iR0h; upz[p] = tz[p]*iR0h;
+            s0[p] = 0.0f; c0[p] = 1.0f;
+#endif
+#if FACTOR
+            {   // every channel's factor at the chunk-origin direction
+                float s2 = 0.0f;
+  #if POLARIZE
+                const float cx_ = pol_ey*upz[p] - pol_ez*upy[p];
+                const float cy_ = pol_ez*upx[p] - pol_ex*upz[p];
+                const float cz_ = pol_ex*upy[p] - pol_ey*upx[p];
+                s2 = fmaf(cz_,cz_, fmaf(cy_,cy_, cx_*cx_));
+  #endif
+                #pragma unroll
+                for (int m = 0; m < MB; ++m) {
+                    const float2 f = chan_factor(m, upx[p], upy[p], upz[p], s2, k_global, s_ch, s_wk,
+                                                 anom_x, anom_y, f0_zero, qcut[p], pol_deg);
+                    cfr[p][m] = f.x; cfi[p][m] = f.y;
+                }
+            }
+#elif POLARIZE
+            cux[p] = pol_ey*upz[p] - pol_ez*upy[p];
+            cuy[p] = pol_ez*upx[p] - pol_ex*upz[p];
+            cuz[p] = pol_ex*upy[p] - pol_ey*upx[p];
+#endif
+        }
+
+        #pragma unroll UNROLL
+        for (int j = 0; j < CHUNK; ++j) {
+            const float4 P = s_pos[j];            // one LDS.128 shared by all PIX
+            float2 A[MB];
+            #pragma unroll
+            for (int m = 0; m < MB; ++m) A[m] = s_amp[j * MB + m];
+#if !PREPASS
+            #pragma unroll
+            for (int m = 0; m < MB; ++m) {
+                float sl, cl;
+                sincos_2pi_gd(s_ch[m*8+4], s_ch[m*8+5], s_ch[m*8+6], P.x, P.y, P.z, sl, cl);
+                const float lr = cl * lat0[m].x - sl * lat0[m].y;
+                const float li = sl * lat0[m].x + cl * lat0[m].y;
+                A[m] = make_float2(A[m].x * lr - A[m].y * li, A[m].x * li + A[m].y * lr);
+            }
+#endif
+#if !FACTOR && POLARIZE
+            const float cdx = pol_ey*P.z - pol_ez*P.y;   // e x d, shared by all PIX
+            const float cdy = pol_ez*P.x - pol_ex*P.z;
+            const float cdz = pol_ex*P.y - pol_ey*P.x;
+#endif
+            #pragma unroll
+            for (int p = 0; p < PIX; ++p) {
+                const float sp   = fmaf(upz[p],P.z, fmaf(upy[p],P.y, upx[p]*P.x));
+                const float tv   = fmaf(P.w, iR0p[p]*iR0p[p], -2.0f*sp*iR0p[p]);
+                const float poly = sqrt1pm1(tv);
+                // 1/(1+poly) - 1: spherical decay and, without FACTOR, the
+                // atom-pixel direction (pixel - atom) / r = (up - d/R0p) / (1+poly)
+#if DOTV_ORDER >= 3
+                const float ip_  = 1.0f / (1.0f + poly) - 1.0f;
+#elif DOTV_ORDER >= 2
+                const float ip_  = fmaf(poly, poly, -poly);
+#else
+                const float ip_  = -poly;
+#endif
+                float sr, cr;
+                sincos_k(k_global, fmaf(R0p[p], poly, P.x), sr, cr);
+                float ar = 0.0f, ai = 0.0f;
+#if FACTOR
+                #pragma unroll
+                for (int m = 0; m < MB; ++m) {
+                    ar = fmaf(A[m].x, cfr[p][m], fmaf(-A[m].y, cfi[p][m], ar));
+                    ai = fmaf(A[m].x, cfi[p][m], fmaf( A[m].y, cfr[p][m], ai));
+                }
+#else
+                const float g1 = 1.0f + ip_;
+                const float rx = fmaf(-P.x, iR0p[p], upx[p]) * g1;
+                const float ry = fmaf(-P.y, iR0p[p], upy[p]) * g1;
+                const float rz = fmaf(-P.z, iR0p[p], upz[p]) * g1;
+                float s2 = 0.0f;
+  #if POLARIZE
+                const float vx = fmaf(-cdx, iR0p[p], cux[p]) * g1;
+                const float vy = fmaf(-cdy, iR0p[p], cuy[p]) * g1;
+                const float vz = fmaf(-cdz, iR0p[p], cuz[p]) * g1;
+                s2 = fmaf(vz,vz, fmaf(vy,vy, vx*vx));
+  #endif
+                #pragma unroll
+                for (int m = 0; m < MB; ++m) {
+                    const float2 f = chan_factor(m, rx, ry, rz, s2, k_global, s_ch, s_wk,
+                                                 anom_x, anom_y, f0_zero, qcut[p], pol_deg);
+                    ar = fmaf(A[m].x, f.x, fmaf(-A[m].y, f.y, ar));
+                    ai = fmaf(A[m].x, f.y, fmaf( A[m].y, f.x, ai));
+                }
+#endif
+#if DECAY
+                const float w = 1.0f + ip_;
+#else
+                const float w = 1.0f;
+#endif
+                csum[p].x += (ar*cr - ai*sr) * w;
+                csum[p].y += (ar*sr + ai*cr) * w;
+            }
+        }
+        #pragma unroll
+        for (int p = 0; p < PIX; ++p) {
+            const float fx = csum[p].x*c0[p] - csum[p].y*s0[p];
+            const float fy = csum[p].x*s0[p] + csum[p].y*c0[p];
+#if ACC_MODE == 2
+            acc[p].x += (double)fx;
+            acc[p].y += (double)fy;
+#elif ACC_MODE == 1
+            {
+                const float yx = fx - accc[p].x;
+                const float tx_ = acc[p].x + yx;
+                accc[p].x = (tx_ - acc[p].x) - yx;
+                acc[p].x = tx_;
+                const float yy = fy - accc[p].y;
+                const float ty_ = acc[p].y + yy;
+                accc[p].y = (ty_ - acc[p].y) - yy;
+                acc[p].y = ty_;
+            }
+#else
+            acc[p].x += fx;
+            acc[p].y += fy;
+#endif
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int p = 0; p < PIX; ++p) {
+        if (vp[p]) {
+#if ACC_MODE == 2
+            const float ax = (float)acc[p].x, ay = (float)acc[p].y;
+#else
+            const float ax = acc[p].x, ay = acc[p].y;
+#endif
+            out[pidx[p]].x += (ax*cbv[p] - ay*sbv[p]) * rE;
+            out[pidx[p]].y += (ax*sbv[p] + ay*cbv[p]) * rE;
+        }
+    }
+}
+"""
+
+_MULTI_SRC_HASH = hashlib.sha1((_HELPERS + _MULTI_KERNEL).encode("utf-8")).hexdigest()[:12]
+
+#: Defaults of the multi-beam kernel's switches (see beam.set_speedups).
+MULTI_DEFAULT_OPTS = dict(factor=True, prepass=True, acc_mode=1)
+
+#: (pix, unroll, bx, by) candidates for mosaic_fast_multi.  With FACTOR the
+#: per-thread registers grow as 2 PIX MB, so small PIX suits many channels.
+_TUNE_GRID_MULTI = [(4, 4, 16, 16), (2, 4, 16, 16), (1, 4, 16, 16), (4, 4, 16, 32), (2, 8, 16, 16),
+                    (1, 8, 16, 16), (2, 4, 16, 32), (2, 4, 8, 16), (1, 4, 32, 8)]
+
+
+def build_multi(cfg):
+    """Compile (and cache per device) mosaic_fast_multi specialised on ``cfg``."""
+    key = ("multi", int(cp.cuda.Device().id)) + tuple(sorted(cfg.items()))
+    k = _KERNEL_CACHE.get(key)
+    if k is not None:
+        return k
+    defs = "\n".join(f"#define {n} {v}" for n, v in (
+        ("PIX", cfg["pix"]), ("CHUNK", cfg["chunk"]), ("UNROLL", cfg["unroll"]),
+        ("NSER", cfg["nser"]), ("DOTV_ORDER", cfg["dotv_order"]), ("MB", cfg["mb"]),
+        ("USE_ORIGIN", int(cfg["origin"])), ("POLARIZE", int(cfg["polarize"])),
+        ("DECAY", int(cfg["decay"])), ("REMOVE_FWD", int(cfg["remove_fwd"])),
+        ("PHASOR_FP64", int(cfg["phasor_fp64"])), ("FACTOR", int(cfg["factor"])),
+        ("PREPASS", int(cfg["prepass"])), ("ACC_MODE", int(cfg["acc_mode"])),
+        ("FDEG", 1), ("NPANEL", 1), ("POL_POLY", 0), ("PDEG", 1)))   # last four: unused helpers
+    mod = cp.RawModule(code=defs + "\n" + _HELPERS + _MULTI_KERNEL, backend="nvrtc")
+    k = mod.get_function("mosaic_fast_multi")
+    _KERNEL_CACHE[key] = k
+    return k
+
+
+def chan_factors_np(chan, wk, anom, dirs, k, polarize, pol_vec):
+    """(f0(Q_m) + f' - i f'') sqrt(P_m) per direction and channel, float64 (n, M); as chan_factor."""
+    chan = np.asarray(chan, np.float64).reshape(-1, 8)
+    km, ikm = chan[:, :3], chan[:, 3]
+    q = k * dirs[:, None, :] - km[None, :, :]
+    ss = (np.linalg.norm(q, axis=2) * 1e-10 / (4.0 * np.pi)) ** 2
+    w = np.asarray(wk, np.float64)
+    f = w[5] + sum(w[i] * np.exp(-w[6 + i] * ss) for i in range(5)) + complex(anom)
+    if polarize:
+        p, e = float(pol_vec[0]), np.asarray(pol_vec[1:], np.float64)
+        cm = (dirs @ km.T) * ikm[None, :]
+        s2 = np.sum(np.cross(e[None, :], dirs) ** 2, axis=1)
+        f = f * np.sqrt(np.clip(0.5 * (1.0 - p) * (1.0 + cm * cm) + p * s2[:, None], 0.0, 1.0))
+    return f
+
+
+def factor_estimate(chan, wk, anom, dirs, k, excursion, polarize, pol_vec):
+    """Largest relative change of any channel factor over a direction step ``excursion``, sampled at ``dirs``."""
+    f0 = chan_factors_np(chan, wk, anom, dirs, k, polarize, pol_vec)
+    worst = 0.0
+    for i in range(3):
+        d = dirs.copy()
+        d[:, i] += excursion
+        d /= np.linalg.norm(d, axis=1, keepdims=True)
+        f1 = chan_factors_np(chan, wk, anom, d, k, polarize, pol_vec)
+        worst = max(worst, float(np.max(np.abs(f1 - f0) / np.maximum(np.abs(f0), 1e-30))))
+    return worst
+
+
+def sample_directions(xg, yg, zg, n_max=2048):
+    """Unit vectors (n, 3) float64 to up to n_max pixels, evenly through the list."""
+    n = int(xg.size)
+    idx = cp.asarray(np.unique(np.linspace(0, n - 1, min(n, n_max)).astype(np.int64)))
+    d = np.stack([cp.asnumpy(a[idx]).astype(np.float64) for a in (xg, yg, zg)], axis=1)
+    return d / np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-300)
+
+
+def plan_multi(chan, wk, anom, dirs, k, R0_min, radius, origin, polarize, pol_vec, decay,
+               remove_fwd, chunk=128, tol_rad=1e-6, tol_factor=1e-6, phasor_fp64=True, opts=None):
+    """
+    Compile-time constants of mosaic_fast_multi for one species and geometry.
+
+    Args:
+        chan (M, 8): k_m (1/m), 1/|k_m|, g_m (1/m, no 2 pi), 0.
+        dirs (n, 3): unit pixel directions for the factorisation estimate.
+        radius (float): largest atom offset from its chunk origin (origins on)
+            or from the lab origin, in m.
+        opts (dict): factor, prepass, acc_mode (MULTI_DEFAULT_OPTS).
+
+    Returns:
+        tuple: (cfg for build_multi, diagnostics).  FACTOR is on only where
+        factor_estimate over the chunk's direction excursion 2 radius / R0_min
+        stays below tol_factor.
+    """
+    opts = dict(MULTI_DEFAULT_OPTS, **(opts or {}))
+    nser, ser_err = series_order(radius, R0_min, tol_rad, k)
+    poly_max = radius / max(R0_min, 1e-30)
+    dotv_order = 1 if poly_max ** 2 < 1e-9 else (2 if poly_max ** 3 < 1e-7 else 3)
+    excursion = 2.0 * radius / max(R0_min, 1e-30)
+    factor_est = (factor_estimate(chan, wk, anom, dirs, k, excursion, polarize, pol_vec)
+                  if opts["factor"] else float("inf"))
+    factor_on = bool(opts["factor"] and factor_est < tol_factor)
+    cfg = dict(pix=4, chunk=int(chunk), unroll=4, nser=int(nser), dotv_order=int(dotv_order),
+               mb=int(np.asarray(chan).reshape(-1, 8).shape[0]), origin=bool(origin),
+               polarize=bool(polarize), decay=bool(decay), remove_fwd=bool(remove_fwd),
+               phasor_fp64=bool(phasor_fp64), factor=factor_on, prepass=bool(opts["prepass"]),
+               acc_mode=int(opts["acc_mode"]))
+    diag = dict(series_err_rad=ser_err, nser=int(nser), factor_est=factor_est, factor_on=factor_on,
+                excursion=excursion, poly_max=poly_max, origin=bool(origin), radius_m=float(radius),
+                prepass=bool(opts["prepass"]))
+    return cfg, diag
+
+
+def _partition_rows(pos_g, amp_rows, code, chunk):
+    """Per-species runs (positions, amplitude rows, species index, padded length)."""
+    code = np.asarray(code)
+    uniq = np.unique(code)
+    for s in uniq:
+        if uniq.size == 1:
+            gp, ga = pos_g, amp_rows
+        else:
+            sel = cp.asarray(np.flatnonzero(code == s).astype(np.int64))
+            gp, ga = pos_g[sel], amp_rows[sel]
+        m = int(gp.shape[0])
+        yield gp, ga, int(s), ((m + chunk - 1) // chunk) * chunk
+
+
+def _stage_rows(pos_g, amp_rows, ntot, chunk, origin):
+    """Z-order, chunk origins and zero padding of one species run with (N, M) amplitude rows."""
+    m = int(pos_g.shape[0])
+    if origin:
+        o = _morton_sort(pos_g)
+        if o is not None:
+            pos_g = pos_g[o]
+            amp_rows = amp_rows[o]
+        off, org = _chunk_origins(pos_g, chunk)
+        rad = float(cp.sqrt((off.astype(cp.float64) ** 2).sum(1)).max())
+    else:
+        off, org, rad = pos_g, cp.zeros((3,), cp.float32), None
+    px, py, pz = (cp.zeros((ntot,), cp.float32) for _ in range(3))
+    px[:m] = off[:, 0]
+    py[:m] = off[:, 1]
+    pz[:m] = off[:, 2]
+    amp = cp.zeros((ntot, int(amp_rows.shape[1])), cp.complex64)
+    amp[:m] = amp_rows
+    nch = ntot // chunk
+    g = cp.zeros((nch * 3,), cp.float32)
+    g[:min(int(org.size), nch * 3)] = org[:nch * 3]
+    return px, py, pz, amp, g, rad
+
+
+def _launch_multi(cfg, st, bx, by, out, n_slices=1, chunks_per_slice=None):
+    """One mosaic_fast_multi launch; ``out`` holds n_slices * Ny * Nz values."""
+    Ny, Nz = st["npix"]
+    kern = build_multi(cfg)
+    bx, by = fit_block(kern, bx, by)
+    if chunks_per_slice is None:
+        chunks_per_slice = (int(st["n"]) + cfg["chunk"] - 1) // cfg["chunk"]
+    pv = st["pol"]
+    args = (np.int32(st["n"]), st["k"], st["px"], st["py"], st["pz"], st["amp"], st["chan"], st["wk"],
+            st["anom_x"], st["anom_y"], st["f0z"], np.float32(R_E), st["xc"], st["yc"], st["zc"],
+            st["phasor"], out, np.int32(Ny), np.int32(Nz), st["org"], st["lat"],
+            np.int32(max(1, chunks_per_slice)),
+            np.float32(pv[0]), np.float32(pv[1]), np.float32(pv[2]), np.float32(pv[3]))
+    grid = ((Ny + bx - 1) // bx,
+            max(1, ((Nz + by - 1) // by + cfg["pix"] - 1) // cfg["pix"]),
+            int(max(1, n_slices)))
+    kern(grid, (bx, by), args)
+
+
+def _launch_filled_multi(cfg, st, bx, by, out, chunk, n_sm, acc=None):
+    """Launch with the atom range sliced across gridDim.z to fill the card (as _launch_filled)."""
+    Ny, Nz = st["npix"]
+    bx, by = fit_block(build_multi(cfg), bx, by)
+    blocks = ((Ny + bx - 1) // bx) * max(1, ((Nz + by - 1) // by + cfg["pix"] - 1) // cfg["pix"])
+    nch = max(1, int(st["n"]) // chunk)
+    want = (2 * n_sm + blocks - 1) // max(blocks, 1)
+    ns = int(max(1, min(want, nch, MAX_SLICES)))
+    if ns <= 1 and acc is None:
+        hardware.timed_launch("fast_multi", float(st["n"]) * Ny * Nz, _launch_multi, cfg, st, bx, by, out)
+        return
+    per = (nch + ns - 1) // ns
+    ns = (nch + per - 1) // per
+    part = cp.zeros((ns, Ny * Nz), cp.complex64)
+    hardware.timed_launch("fast_multi", float(st["n"]) * Ny * Nz, _launch_multi, cfg, st, bx, by, part,
+                          n_slices=ns, chunks_per_slice=per)
+    if acc is not None:
+        acc += part.sum(axis=0, dtype=cp.complex128)
+    else:
+        out += part.sum(axis=0, dtype=cp.complex128).astype(cp.complex64)
+
+
+def _shape_ok_multi(cfg, pix, unroll, bx, by):
+    try:
+        kern = build_multi(dict(cfg, pix=pix, unroll=unroll))
+    except Exception:
+        return False
+    return kern.attributes["local_size_bytes"] == 0 and bx * by <= kern.attributes["max_threads_per_block"]
+
+
+def default_shape_multi(cfg):
+    """First candidate of _TUNE_GRID_MULTI that compiles without register spills."""
+    for cand in _TUNE_GRID_MULTI:
+        if _shape_ok_multi(cfg, *cand):
+            return cand
+    return _TUNE_GRID_MULTI[2]
+
+
+def autotune_multi(cfg_base, launch_fn, npix, force=False):
+    """(pix, unroll, bx, by) for mosaic_fast_multi by measurement; cached per device, shape and config."""
+    dev = cp.cuda.Device().id
+    key = ("multi", dev, npix) + tuple(sorted((k, v) for k, v in cfg_base.items() if k not in ("pix", "unroll")))
+    if not force and key in _TUNE_CACHE:
+        return _TUNE_CACHE[key]
+    key_str = "multi|" + "|".join(str(x) for x in key[2:]) + "|" + _MULTI_SRC_HASH
+    if not force:
+        stored = hardware.tune_entry(key_str)
+        if stored is not None and tuple(stored) in [tuple(c) for c in _TUNE_GRID_MULTI]:
+            _TUNE_CACHE[key] = tuple(stored)
+            return _TUNE_CACHE[key]
+    first = default_shape_multi(cfg_base)
+    try:
+        t_end = time.perf_counter() + 1.0               # clocks up before timing
+        while time.perf_counter() < t_end:
+            launch_fn(dict(cfg_base, pix=first[0], unroll=first[1]), first[2], first[3], first[0])
+            cp.cuda.Device().synchronize()
+    except Exception:
+        pass
+    best, best_t = first, 0.0
+    for pix, unroll, bx, by in _TUNE_GRID_MULTI:
+        if not _shape_ok_multi(cfg_base, pix, unroll, bx, by):
+            continue
+        cfg = dict(cfg_base, pix=pix, unroll=unroll)
+        try:
+            ev0, ev1 = cp.cuda.Event(), cp.cuda.Event()
+            ev0.record()
+            launch_fn(cfg, bx, by, pix)
+            ev1.record()
+            ev1.synchronize()
+            one = max(cp.cuda.get_elapsed_time(ev0, ev1), 1e-3)
+            reps = int(min(50, max(3, math.ceil(50.0 / one))))
+            ev0.record()
+            for _ in range(reps):
+                launch_fn(cfg, bx, by, pix)
+            ev1.record()
+            ev1.synchronize()
+            dt = cp.cuda.get_elapsed_time(ev0, ev1) / reps
+        except Exception:
+            continue
+        if dt > 0 and (1.0 / dt) > best_t:
+            best_t, best = 1.0 / dt, (pix, unroll, bx, by)
+    _TUNE_CACHE[key] = best
+    hardware.save_tune_entry(key_str, best)
+    return best
+
+
+def dispatch_multi(pos_m_g, amp_g, species_code, wk_rows, f0z_rows, anom_rows, chan,
+                   xg, yg, zg, out, Ny, Nz, k_global, polarization=True, pol_vec=None,
+                   decay=False, remove_forward=True, chunk=128, tol_rad=1e-6, tol_decline=None,
+                   tol_factor=1e-6, phasor_fp64=True, origin=None, tune=True, opts=None,
+                   det_extent=None, acc=None, dirs_sample=None, info=None):
+    """
+    One multi-beam interaction pass on mosaic_fast_multi, or decline.
+
+    Args:
+        pos_m_g (cupy.ndarray): (N, 3) float32 absolute positions in metres.
+        amp_g (cupy.ndarray): (N, M) complex64 per-atom channel amplitudes:
+            E_m(r_j) exp(2 pi i g_m . r_j) with opts["prepass"] (default),
+            E_m(r_j) without.
+        chan (array): (M, 8) k_m (1/m), 1/|k_m|, g_m (1/m, no 2 pi), 0.
+        pol_vec (tuple): (p, ex, ey, ez), with polarization.
+        origin (bool or None): per-chunk origins; None uses them for R0_min >= 1 mm.
+        opts (dict): factor, prepass, acc_mode (MULTI_DEFAULT_OPTS).
+        acc (cupy.ndarray or None): complex128 field the launches add to, else ``out``.
+        info (dict or None): filled with the plan of the last species run.
+
+    Returns:
+        bool: True if the pass ran.  False (nothing written) when the
+        |p - r| series cannot meet max(tol_rad, tol_decline).
+    """
+    n = int(pos_m_g.shape[0])
+    if n == 0:
+        return True
+    M = int(amp_g.shape[1])
+    chan = np.asarray(chan, np.float64).reshape(M, 8)
+    opts = dict(MULTI_DEFAULT_OPTS, **(opts or {}))
+    R0_min = float(det_extent[0]) if det_extent is not None else detector_extent(xg, yg, zg)[0]
+    half = float(cp.linalg.norm(pos_m_g, axis=1).max())
+    origin_on = use_local_origins(half, R0_min) if origin is None else bool(origin)
+    if dirs_sample is None:
+        dirs_sample = sample_directions(xg, yg, zg)
+    pv = (tuple(float(v) for v in pol_vec) if (polarization and pol_vec is not None)
+          else (0.0, 0.0, 1.0, 0.0))
+    n_sm = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)["multiProcessorCount"]
+    phz = (pixel_phasor(xg, yg, zg, k_global) if phasor_fp64 else cp.zeros((1,), cp.complex64))
+    chan_d = cp.asarray(chan.astype(np.float32).ravel())
+    runs = []
+    for gpos, gamp, sid, ntot in _partition_rows(pos_m_g, amp_g, species_code, chunk):
+        px, py, pz, gamp, org, rad = _stage_rows(gpos, gamp, ntot, chunk, origin_on)
+        anom = complex(anom_rows[sid])
+        cfg, diag = plan_multi(chan, wk_rows[sid], anom, dirs_sample, float(k_global), R0_min,
+                               rad if origin_on else half, origin_on, bool(polarization), pv,
+                               bool(decay), bool(remove_forward), chunk=chunk, tol_rad=tol_rad,
+                               tol_factor=tol_factor, phasor_fp64=phasor_fp64, opts=opts)
+        limit = tol_rad if tol_decline is None else max(tol_rad, tol_decline)
+        if diag["series_err_rad"] > limit:
+            return False
+        if cfg["prepass"]:
+            lat = cp.zeros((1,), cp.complex64)
+        else:
+            nch = ntot // chunk
+            o = org.reshape(-1, 3)[:nch].astype(cp.float64) if origin_on else cp.zeros((nch, 3))
+            lat = cp.ascontiguousarray(cp.exp(2j * np.pi * (o @ cp.asarray(chan[:, 4:7].T))).astype(cp.complex64))
+        st = dict(n=ntot, k=np.float32(k_global), px=px, py=py, pz=pz,
+                  amp=cp.ascontiguousarray(gamp.reshape(-1)), chan=chan_d,
+                  wk=cp.asarray(np.asarray(wk_rows[sid], np.float32)),
+                  anom_x=np.float32(anom.real), anom_y=np.float32(anom.imag),
+                  f0z=np.float32(f0z_rows[sid]), xc=xg, yc=yg, zc=zg, phasor=phz,
+                  npix=(Ny, Nz), org=org, lat=lat, pol=pv)
+        runs.append((cfg, st, diag))
+    for cfg, st, diag in runs:
+        if tune:
+            scratch = cp.zeros_like(out)
+            stp = dict(st, n=min(int(st["n"]), PROBE_CHUNKS * chunk))
+            stp["n"] = max(chunk, (stp["n"] // chunk) * chunk)
+            shape = autotune_multi(cfg, lambda c, b1, b2, p: _launch_multi(c, stp, b1, b2, scratch), Ny * Nz)
+            del scratch, stp
+        else:
+            shape = default_shape_multi(cfg)
+        pix, unroll, bx, by = shape
+        _launch_filled_multi(dict(cfg, pix=pix, unroll=unroll), st, bx, by, out, chunk, n_sm, acc=acc)
+        if isinstance(info, dict):
+            info.update(diag)
+            info.update({"shape": [int(v) for v in shape], "mb": M})
     return True
