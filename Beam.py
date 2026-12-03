@@ -13,6 +13,7 @@ import threading
 import traceback
 import warnings
 import hashlib
+import itertools
 from Logging import logging
 import hardware
 try:
@@ -5225,6 +5226,1142 @@ class beam(logging):
             bd["cos_theta"] = float(np.clip(np.dot(kv / kn, k_hat), -1.0, 1.0)) if kn > 0 else 1.0
         return out, info
 
+    # -------------------------------------------------------------------------
+    # Adaptive beam sets (adaptive_beams_plan.md, phases 1 and 3): lattice
+    # domains from the atoms, candidate channels on every beam's Ewald sphere,
+    # a first-order screen driven by the stored pass-1 envelopes, and a closure
+    # loop over pass 1.  Pass 1 stays dense (all M x M couplings).
+    # -------------------------------------------------------------------------
+    ADAPTIVE_DEFAULTS = {
+        "tile_A": 200.0,          # tile side (grid centred on the sample's bounding box)
+        "sub_A": 48.0,            # sub-box side of the lattice FFT
+        "grid_A": 0.4,            # FFT grid spacing
+        "n_peaks": 64,            # FFT peaks refined per sub-box
+        "s_min": 0.15,            # confirmed peak: |S(g)| / S(0), f0(0)-weighted lattice sum
+        "min_atoms": 200,         # sub-boxes with fewer atoms are skipped
+        "b_add": 0.1,             # Born parameter at which a channel joins pass 1
+        "b_abs_min": 1e-3,        # ... and its first-order amplitude, in units of the incident
+        "b_screen": 0.03,         # analytic bound below which a channel is not screened
+        "phi_max": 0.2,           # rad per grid cell: carrier and lattice merge tolerance
+        "merge_tiles": 2,         # domains this small join a matching family within merge_loose
+        "merge_loose": 5e-3,      # relative basis misfit (boundary components fitted from few atoms)
+        "refine_all_atoms": True,  # family bases from all atoms of their single-family tiles
+        "gamma_min": 0.05,        # |cos| to the march axis at or below which a channel is grazing
+        "max_beams": 8,
+        "max_iter": 4,
+        "F_min": 1e-3,            # |F_G / F_0| floor of a candidate
+        "domains": "auto",        # or a list of Crystal objects (no discovery)
+        "fam_max_atoms": 200_000,  # atoms per family for the F_G lattice sums
+    }
+
+    def _array_module(self):
+        """CuPy when a CUDA device is usable, else NumPy."""
+        xp = getattr(self, "_xp_mod", None)
+        if xp is None:
+            xp = np
+            if cp is not None:
+                try:
+                    if int(cp.cuda.runtime.getDeviceCount()) > 0:
+                        xp = cp
+                except Exception:
+                    xp = np
+            self._xp_mod = xp
+        return xp
+
+    @staticmethod
+    def _xp_scatter_add(xp, out, idx, val):
+        if xp is np:
+            np.add.at(out, idx, val)
+        else:
+            cupyx.scatter_add(out, idx, val)
+
+    @staticmethod
+    def _to_host(a):
+        return a if isinstance(a, np.ndarray) else (a.get() if hasattr(a, "get") else np.asarray(a))
+
+    def _f_complex(self, el, g_mag):
+        """f0(s = |g| / 2) + f' - i f'' of one element (chi-map convention); 0 when unknown."""
+        tabs = getattr(self, "_fc_tabs", None)
+        if tabs is None:
+            f0db = self.parse_f0_db_all('f0_WaasKirf.dat')
+            tabs = (f0db, self.parse_f1f2_db_all('f1f2_CromerLiberman.dat'), self._build_f0_zero_dict(f0db))
+            self._fc_tabs = tabs
+        f0db, f12db, f0z = tabs
+        p = f0db.get(el)
+        if p is None:
+            return 0j
+        if g_mag < 1e-10:
+            f0 = float(f0z.get(el, 0.0))
+        else:
+            ss = (0.5 * float(g_mag)) ** 2
+            f0 = float(p[5]) + sum(float(p[i]) * math.exp(-float(p[6 + i]) * ss) for i in range(5))
+        t = f12db.get(el)
+        if t is None:
+            return complex(f0, 0.0)
+        c = self.get_f1f2_from_params(self._energy, t)
+        return complex(f0 + float(c.real), -float(c.imag))
+
+    def _tile_atoms(self, sample, stage, tile_A, sub_A):
+        """
+        Tiles of side tile_A on a lab grid centred on the sample's bounding box,
+        and the atoms of each tile's sub-box: the cube of side sub_A around the
+        tile's atom centroid, moved inside the tile.  Three passes over the
+        chunks (bounds; counts and centroids; sub-boxes).
+
+        Returns dict: key (n, 3) tile indices, origin (3,), tile_A, side, count
+        (n,), centroid (n, 3), lo (n, 3) sub-box corners, pos list of (m, 3)
+        float64 lab positions, spc list of (m,) str; None without atoms.
+        """
+        R = np.asarray(stage.rotation, np.float64)
+        T = np.asarray(stage.translation, np.float64)
+        L = float(tile_A)
+        s = float(min(sub_A, tile_A))
+        nch = int(sample.chunk_total or 0)
+
+        def chunks():
+            for cid in range(1, nch + 1):
+                pos = sample.load_chunk_positions(cid, use_gpu=False)
+                if pos is None or len(pos) == 0:
+                    continue
+                yield cid, np.asarray(pos, np.float64) @ R.T + T
+
+        lo_b, hi_b = np.full(3, np.inf), np.full(3, -np.inf)
+        for _, p in chunks():
+            lo_b, hi_b = np.minimum(lo_b, p.min(0)), np.maximum(hi_b, p.max(0))
+        if not np.all(np.isfinite(lo_b)):
+            return None
+        n_t = np.maximum(1, np.ceil((hi_b - lo_b) / L - 1e-9).astype(np.int64))
+        origin = 0.5 * (lo_b + hi_b) - 0.5 * n_t * L
+        strides = np.array([n_t[1] * n_t[2], n_t[2], 1], np.int64)
+
+        def code_of(p):
+            return np.clip(np.floor((p - origin) / L).astype(np.int64), 0, n_t - 1) @ strides
+
+        cnt, acc = {}, {}
+        for _, p in chunks():
+            u, inv = np.unique(code_of(p), return_inverse=True)
+            inv = inv.ravel()
+            c = np.bincount(inv, minlength=u.size)
+            sx = np.stack([np.bincount(inv, weights=p[:, i], minlength=u.size) for i in range(3)], 1)
+            for j, kk in enumerate(u.tolist()):
+                cnt[kk] = cnt.get(kk, 0) + int(c[j])
+                acc[kk] = acc.get(kk, 0.0) + sx[j]
+        codes = np.array(sorted(cnt), dtype=np.int64)
+        key = np.stack([codes // strides[0], (codes // strides[1]) % n_t[1], codes % n_t[2]], 1)
+        count = np.array([cnt[c] for c in codes.tolist()], np.int64)
+        cen = np.array([acc[c] for c in codes.tolist()], np.float64) / count[:, None]
+        t_lo = origin + key * L
+        lo = np.clip(cen - 0.5 * s, t_lo, t_lo + L - s)
+        pos_l = [[] for _ in range(codes.size)]
+        spc_l = [[] for _ in range(codes.size)]
+        for cid, p in chunks():
+            idx = np.searchsorted(codes, code_of(p))
+            q = p - lo[idx]
+            ii = np.flatnonzero(np.all((q >= 0.0) & (q < s), axis=1))
+            if ii.size == 0:
+                continue
+            spc = np.asarray(sample.load_chunk_species(cid, use_gpu=False)).astype(str)
+            ii = ii[np.argsort(idx[ii], kind="stable")]
+            t_ids, starts = np.unique(idx[ii], return_index=True)
+            ends = np.append(starts[1:], ii.size)
+            for t, a, b in zip(t_ids.tolist(), starts.tolist(), ends.tolist()):
+                pos_l[t].append(p[ii[a:b]])
+                spc_l[t].append(spc[ii[a:b]])
+        return {"key": key, "origin": origin, "tile_A": L, "side": s, "count": count, "centroid": cen,
+                "lo": lo, "n_t": n_t, "strides": strides, "codes": codes,
+                "pos": [np.concatenate(v) if v else np.zeros((0, 3)) for v in pos_l],
+                "spc": [np.concatenate(v) if v else np.zeros(0, dtype=str) for v in spc_l]}
+
+    @staticmethod
+    def _refine_lattice_peaks(Xc, W, G0, max_step, xp, n_iter=4, batch=64):
+        """
+        Newton steps to the maximum of |S(g)|^2, S(g) = sum_j W_j exp(-2 pi i
+        g.x_j), from each row of G0 (1/A).  Where the Hessian is not negative
+        definite the step is max_step / 2 along the gradient; components are
+        clipped to max_step.
+
+        Returns (G (n, 3) float64, |S(G)| / sum W (n,)).
+        """
+        X = xp.asarray(np.asarray(Xc, np.float64))
+        Wg = xp.asarray(np.asarray(W, np.float64))
+        W0 = float(np.sum(W))
+        G = np.array(G0, dtype=np.float64).reshape(-1, 3)
+        two_pi = 2.0 * np.pi
+        pairs = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]
+        XX = [X[:, i] * X[:, j] for i, j in pairs]
+        h = beam._to_host
+
+        def sums(Gb, second=True):
+            w = Wg[:, None] * xp.exp(-1j * two_pi * (X @ xp.asarray(Gb.T)))
+            S0 = h(w.sum(axis=0))
+            if not second:
+                return S0, None, None
+            return S0, h(X.T @ w), h(xp.stack([xx @ w for xx in XX]))
+
+        for _ in range(int(n_iter)):
+            for b0 in range(0, G.shape[0], batch):
+                Gb = G[b0:b0 + batch]
+                S0, S1, S2 = sums(Gb)
+                grad = 4.0 * np.pi * np.imag(np.conj(S0)[None, :] * S1)             # (3, K)
+                full = np.empty((3, 3, Gb.shape[0]), dtype=np.complex128)
+                for q, (i, j) in enumerate(pairs):
+                    full[i, j] = S2[q]
+                    full[j, i] = S2[q]
+                Hm = np.moveaxis(8.0 * np.pi ** 2 * np.real(S1[:, None, :] * np.conj(S1)[None, :, :]
+                                                            - np.conj(S0)[None, None, :] * full), 2, 0)
+                negdef = np.linalg.eigvalsh(Hm).max(axis=1) < 0.0
+                step = np.zeros_like(Gb)
+                if negdef.any():
+                    step[negdef] = -np.linalg.solve(Hm[negdef], grad.T[negdef][..., None])[..., 0]
+                gn = np.linalg.norm(grad.T, axis=1)
+                up = (~negdef) & (gn > 0)
+                step[up] = 0.5 * max_step * grad.T[up] / gn[up, None]
+                G[b0:b0 + batch] = Gb + np.clip(step, -max_step, max_step)
+        S = np.concatenate([np.abs(sums(G[b0:b0 + batch], second=False)[0])
+                            for b0 in range(0, G.shape[0], batch)]) if G.shape[0] else np.zeros(0)
+        return G, S / max(W0, 1e-300)
+
+    @staticmethod
+    def _hnf_basis(Hint):
+        """Basis rows (3, 3) of the integer row lattice spanned by Hint (n, 3); None below rank 3."""
+        rows = [[int(v) for v in r] for r in np.asarray(Hint, dtype=np.int64)]
+        rows = [r for r in rows if any(r)]
+        basis = []
+        for col in range(3):
+            while True:
+                nz = [r for r in rows if r[col] != 0]
+                if len(nz) <= 1:
+                    break
+                piv = min(nz, key=lambda r: abs(r[col]))
+                new = [piv]
+                for r in rows:
+                    if r is piv:
+                        continue
+                    if r[col] != 0:
+                        q = r[col] // piv[col]
+                        r = [a - q * b for a, b in zip(r, piv)]
+                    if any(r):
+                        new.append(r)
+                rows = new
+            nz = [r for r in rows if r[col] != 0]
+            if not nz:
+                return None
+            basis.append(nz[0])
+            rows = [r for r in rows if r is not nz[0]]
+        return np.array(basis, dtype=np.int64)
+
+    @staticmethod
+    def _lll_reduce(B, delta=0.75):
+        """LLL-reduced, right-handed basis rows of the lattice spanned by the rows of B (3, 3)."""
+        B = np.array(B, dtype=np.float64)
+
+        def gso(B):
+            Bs, mu = B.copy(), np.zeros((3, 3))
+            for i in range(3):
+                for j in range(i):
+                    mu[i, j] = (B[i] @ Bs[j]) / (Bs[j] @ Bs[j])
+                    Bs[i] = Bs[i] - mu[i, j] * Bs[j]
+            return Bs, mu
+
+        Bs, mu = gso(B)
+        k, it = 1, 0
+        while k < 3 and it < 500:
+            it += 1
+            for j in range(k - 1, -1, -1):
+                q = round(mu[k, j])
+                if q:
+                    B[k] -= q * B[j]
+                    Bs, mu = gso(B)
+            if Bs[k] @ Bs[k] >= (delta - mu[k, k - 1] ** 2) * (Bs[k - 1] @ Bs[k - 1]):
+                k += 1
+            else:
+                B[[k, k - 1]] = B[[k - 1, k]]
+                Bs, mu = gso(B)
+                k = max(k - 1, 1)
+        if np.linalg.det(B) < 0.0:
+            B[2] = -B[2]
+        return B
+
+    @staticmethod
+    def _lattice_match(Bu, Bv, tol_int=0.1):
+        """(C, misfit) with C integer unimodular, Bu ~ C Bv, misfit |Bu - C Bv| / |Bu|; None otherwise."""
+        try:
+            C = Bu @ np.linalg.inv(Bv)
+        except np.linalg.LinAlgError:
+            return None
+        Ci = np.round(C)
+        if np.max(np.abs(C - Ci)) > tol_int or abs(abs(np.linalg.det(Ci)) - 1.0) > 1e-6:
+            return None
+        return Ci, float(np.linalg.norm(Bu - Ci @ Bv) / np.linalg.norm(Bu))
+
+    @classmethod
+    def _lattices_from_peaks(cls, G, S, tol=0.05, tol_frac=0.03, min_inliers=6, max_lattices=3,
+                             n_top=12):
+        """
+        Lattices that index a set of peak vectors (one half-space, 1/A).
+
+        A basis from the triple of the n_top strongest unused peaks whose
+        lattice scores highest: summed strength of the peaks it indexes (all
+        coordinates within tol of integers) times its occupancy, the fraction
+        of its points with |G| up to the median indexed |G| that hold a peak.
+        Occupancy keeps a Sigma-3 twin boundary from being indexed by the
+        common finer lattice of matrix and twin.  Extended to a finer lattice
+        when at least 3 more peaks sit within tol_frac of k / d (d <= 4), the
+        Hermite basis of the generators indexes them and the score rises;
+        LLL-reduced and refined by least squares on the indexed peaks.
+        Repeated on the peaks left (twins, boundaries), max_lattices times.
+
+        Returns list of (B (3, 3) rows, indices of the indexed peaks).
+        """
+        G = np.asarray(G, np.float64).reshape(-1, 3)
+        S = np.asarray(S, np.float64).reshape(-1)
+
+        def indexed(B):
+            C = G @ np.linalg.inv(B)
+            return C, np.max(np.abs(C - np.round(C)), axis=1) < tol
+
+        def score(B, ok):
+            if not ok.any():
+                return 0.0
+            gc = float(np.median(np.linalg.norm(G[ok], axis=1))) * (1.0 + 1e-9)
+            hm = np.ceil(gc * np.linalg.norm(np.linalg.inv(B).T, axis=1)).astype(np.int64)
+            if np.prod(2 * hm + 1) > 200_000:
+                return 0.0
+            Hl = np.stack(np.meshgrid(*[np.arange(-h, h + 1) for h in hm], indexing="ij"), -1).reshape(-1, 3)
+            Gl = Hl @ B
+            gl = np.linalg.norm(Gl, axis=1)
+            n_pts = 0.5 * int(np.sum((gl > 1e-9) & (gl <= gc)))
+            n_in = int(np.sum(np.linalg.norm(G[ok], axis=1) <= gc))
+            return float(S[ok].sum()) * min(1.0, n_in / max(n_pts, 1.0))
+
+        free = np.ones(G.shape[0], dtype=bool)
+        out = []
+        for _ in range(int(max_lattices)):
+            pool = np.flatnonzero(free)
+            if pool.size < 3:
+                break
+            pool = pool[np.argsort(-S[pool])][:int(n_top)]
+            best = None
+            for a, b, c in itertools.combinations(pool.tolist(), 3):
+                B = G[[a, b, c]]
+                det = abs(float(np.linalg.det(B)))
+                if det < 0.05 * float(np.prod(np.linalg.norm(B, axis=1))):
+                    continue
+                _, ok = indexed(B)
+                key = (score(B, ok), -det)
+                if best is None or key > best[0]:
+                    best = (key, B)
+            if best is None:
+                break
+            B = best[1]
+            C, ok = indexed(B)
+            gens = [np.eye(3, dtype=np.int64) * 12]
+            for d in (2, 3, 4):
+                fr = (~ok) & (np.max(np.abs(C * d - np.round(C * d)), axis=1) < tol_frac * d)
+                if fr.any():
+                    gens.append(np.round(C[fr] * 12.0).astype(np.int64))
+            if len(gens) > 1:
+                Hb = cls._hnf_basis(np.concatenate(gens))
+                if Hb is not None:
+                    B2 = (Hb / 12.0) @ B
+                    _, ok2 = indexed(B2)
+                    if int((ok2 & ~ok).sum()) >= 3 and score(B2, ok2) > score(B, ok):
+                        B, ok = B2, ok2
+            B = cls._lll_reduce(B)
+            C, ok = indexed(B)
+            if int(ok.sum()) < int(min_inliers):
+                break
+            Hk = np.round(C[ok])
+            sw = np.sqrt(S[ok])[:, None]
+            B = np.linalg.lstsq(Hk * sw, G[ok] * sw, rcond=None)[0]
+            _, ok = indexed(B)
+            out.append((B, np.flatnonzero(ok)))
+            free &= ~ok
+        # a lattice whose points all belong to another one found here (fundamental
+        # lattice of an ordered superlattice) adds nothing: keep the finer one
+        keep = []
+        for i, (Bi, _) in enumerate(out):
+            sub = False
+            for j, (Bj, _) in enumerate(out):
+                if i != j and abs(np.linalg.det(Bj)) < abs(np.linalg.det(Bi)) * (1.0 - 1e-6):
+                    Cij = Bi @ np.linalg.inv(Bj)
+                    sub = sub or bool(np.max(np.abs(Cij - np.round(Cij))) < tol)
+            if not sub:
+                keep.append(i)
+        return [out[i] for i in keep]
+
+    def _subbox_lattices(self, P, W, lo, side, g_min, sp, xp):
+        """
+        Lattices of the atoms of one sub-box.
+
+        CIC deposit of the weights W (f0(0)) on a grid of ~grid_A; local maxima
+        of |FFT| with |g| >= g_min and |g_i| <= 0.45 / h_i, at least 0.1 of the
+        largest, in one half-space; the n_peaks strongest are refined to the
+        maximum of the exact weighted lattice sum (parabolic start on log|F|,
+        Newton) and kept when |S| / S(0) >= max(s_min, 4 / sqrt(n_eff)).
+
+        Returns (lattices of _lattices_from_peaks, confirmed G (n, 3), S (n,)).
+        """
+        none = ([], np.zeros((0, 3)), np.zeros(0))
+        m = int(P.shape[0])
+        side3 = np.full(3, float(side))
+        n = np.maximum(16, np.ceil(side3 / float(sp["grid_A"])).astype(np.int64))
+        n += n % 2
+        hh = side3 / n
+        X = xp.asarray((P - lo) / hh)
+        Wg = xp.asarray(np.asarray(W, np.float64))
+        i0 = xp.floor(X).astype(xp.int64)
+        fr = X - i0
+        rho = xp.zeros(int(np.prod(n)), dtype=xp.float64)
+        for o in itertools.product((0, 1), repeat=3):
+            w = Wg.copy()
+            flat = xp.zeros(m, dtype=xp.int64)
+            for a in range(3):
+                w = w * (fr[:, a] if o[a] else 1.0 - fr[:, a])
+                flat = flat * int(n[a]) + (i0[:, a] + o[a]) % int(n[a])
+            self._xp_scatter_add(xp, rho, flat, w)
+        F = xp.abs(xp.fft.fftn(rho.reshape(tuple(int(v) for v in n))))
+        del rho, X, i0, fr
+        freq = [xp.fft.fftfreq(int(n[a]), d=float(hh[a])) for a in range(3)]
+        GX, GY, GZ = xp.meshgrid(*freq, indexing="ij")
+        valid = ((GX * GX + GY * GY + GZ * GZ >= g_min * g_min) & (xp.abs(GX) <= 0.45 / hh[0])
+                 & (xp.abs(GY) <= 0.45 / hh[1]) & (xp.abs(GZ) <= 0.45 / hh[2]))
+        half = (GX > 0) | ((GX == 0) & (GY > 0)) | ((GX == 0) & (GY == 0) & (GZ > 0))
+        Fv = xp.where(valid, F, 0.0)
+        Fmax = float(Fv.max())
+        if not Fmax > 0.0:
+            return none
+        cand = xp.flatnonzero((half & (Fv >= 0.1 * Fmax)).ravel())
+        del GX, GY, GZ, valid, half, Fv
+        nn = xp.asarray(n)
+        ijk = xp.stack(xp.unravel_index(cand, F.shape), 1)
+        Fc = F.ravel()[cand]
+        ok = xp.ones(int(cand.size), dtype=bool)
+        for d in itertools.product((-1, 0, 1), repeat=3):
+            if d != (0, 0, 0):
+                q = (ijk + xp.asarray(d)) % nn
+                ok &= Fc >= F[q[:, 0], q[:, 1], q[:, 2]]
+        ijk, Fc = ijk[ok], Fc[ok]
+        ijk = ijk[xp.argsort(-Fc)[:int(sp["n_peaks"])]]
+        if int(ijk.shape[0]) == 0:
+            return none
+        G0 = xp.zeros((int(ijk.shape[0]), 3), dtype=xp.float64)
+        l0 = xp.log(F[ijk[:, 0], ijk[:, 1], ijk[:, 2]] + 1e-300)
+        for a in range(3):
+            e = xp.asarray([1 if i == a else 0 for i in range(3)])
+            qm, qp = (ijk - e) % nn, (ijk + e) % nn
+            lm = xp.log(F[qm[:, 0], qm[:, 1], qm[:, 2]] + 1e-300)
+            lp = xp.log(F[qp[:, 0], qp[:, 1], qp[:, 2]] + 1e-300)
+            den = lm - 2.0 * l0 + lp
+            dlt = xp.where(den < 0.0, 0.5 * (lm - lp) / xp.where(den < 0.0, den, -1.0), 0.0)
+            G0[:, a] = freq[a][ijk[:, a]] + xp.clip(dlt, -0.5, 0.5) / float(n[a] * hh[a])
+        del F
+        G, S = self._refine_lattice_peaks(P - P.mean(axis=0), W, self._to_host(G0), 0.25 / float(side), xp)
+        Wn = np.asarray(W, np.float64)
+        n_eff = float(Wn.sum()) ** 2 / max(float((Wn * Wn).sum()), 1e-300)
+        keep = S >= max(float(sp["s_min"]), 4.0 / math.sqrt(max(n_eff, 1.0)))
+        G, S = G[keep], S[keep]
+        return self._lattices_from_peaks(G, S), G, S
+
+    def _discover_domains(self, sample, stage, sp):
+        """
+        Lattice domains of the sample (adaptive_beams_plan.md 3.1).
+
+        Per tile, the sub-box lattices (_subbox_lattices).  Components of
+        neighbouring tiles (26-neighbourhood) are one domain when their bases
+        map onto each other by a unimodular integer matrix with relative misfit
+        <= tol_rel; domains whose lattices match anywhere in the sample form a
+        family (one reflection set).  Bases are atom-weighted means, LLL-reduced.
+        tol_rel = max(3e-4, phi_max / (2 pi pitch g_max)), g_max = 2 / lambda:
+        within a domain no reachable G moves by more than phi_max per grid cell.
+
+        Returns dict: tiles (key, origin, tile_A, count, comps [(domain,
+        family), ...] per tile, n_confirmed), domains, families (B, domains,
+        chi0, extent_A, pos, spc for the F_G sums), tol_rel, t_s.
+        """
+        t0 = time.time()
+        xp = self._array_module()
+        lam_A = float(self._wavelength) * 1e10
+        k_hat = np.asarray(self._direction, dtype=np.float64)
+        k_hat = k_hat / np.linalg.norm(k_hat)
+        pitch = float(max(float(getattr(self, "_beam_du", 0.0) or 0.0),
+                          float(getattr(self, "_beam_dv", 0.0) or 0.0), 1.0))
+        tol_rel = max(3e-4, float(sp["phi_max"]) / (2.0 * np.pi * pitch * 2.0 / lam_A))
+        ta = self._tile_atoms(sample, stage, sp["tile_A"], sp["sub_A"])
+        if ta is None:
+            return {"tiles": None, "domains": [], "families": [], "tol_rel": tol_rel, "t_s": 0.0}
+        nt = int(ta["key"].shape[0])
+        d_nn = self._estimate_nearest_neighbor_distance(sample) or 2.5
+        g_min = 0.25 / float(d_nn)
+        f0z = self._build_f0_zero_dict(self.parse_f0_db_all('f0_WaasKirf.dat'))
+        comps, n_conf, dens = [], np.zeros(nt, np.int64), np.zeros(nt)
+        for t in range(nt):
+            P = ta["pos"][t]
+            if P.shape[0] < int(sp["min_atoms"]):
+                continue
+            labs, inv = np.unique(ta["spc"][t], return_inverse=True)
+            W = np.array([float(f0z.get(str(el), 1.0)) for el in labs])[inv.ravel()]
+            lats, Gc, Sc = self._subbox_lattices(P, W, ta["lo"][t], ta["side"], g_min, sp, xp)
+            n_conf[t] = int(Sc.size)
+            dens[t] = P.shape[0] / max(float(np.prod(np.maximum(np.ptp(P, axis=0), 1.0))), 1.0)
+            for B, idx in lats:
+                comps.append({"tile": t, "B": B, "w": float(P.shape[0]), "S": float(np.mean(Sc[idx])),
+                              "n_idx": int(idx.size)})
+
+        def union_find(n, pairs):
+            par = list(range(n))
+
+            def find(i):
+                while par[i] != i:
+                    par[i] = par[par[i]]
+                    i = par[i]
+                return i
+            for i, j in pairs:
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    par[max(ri, rj)] = min(ri, rj)
+            groups = {}
+            for i in range(n):
+                groups.setdefault(find(i), []).append(i)
+            return list(groups.values())
+
+        def mean_basis(members):
+            ref = max(members, key=lambda x: x[1])[0]
+            acc, ws = np.zeros((3, 3)), 0.0
+            for B, w in members:
+                mt = self._lattice_match(B, ref, tol_int=0.25)
+                if mt is not None:
+                    acc += w * (np.linalg.inv(mt[0]) @ B)
+                    ws += w
+            return self._lll_reduce(acc / ws if ws > 0 else ref)
+
+        by_tile = {}
+        for ci, c in enumerate(comps):
+            by_tile.setdefault(c["tile"], []).append(ci)
+        kmap = {tuple(int(v) for v in ta["key"][t]): t for t in range(nt)}
+        offs = [d for d in itertools.product((-1, 0, 1), repeat=3) if d != (0, 0, 0)]
+        pairs = []
+        for ci, c in enumerate(comps):
+            kt = ta["key"][c["tile"]]
+            for d in offs:
+                t2 = kmap.get((int(kt[0]) + d[0], int(kt[1]) + d[1], int(kt[2]) + d[2]))
+                for cj in by_tile.get(t2, ()) if t2 is not None else ():
+                    if cj > ci:
+                        mt = self._lattice_match(c["B"], comps[cj]["B"])
+                        if mt is not None and mt[1] <= tol_rel:
+                            pairs.append((ci, cj))
+        L = float(ta["tile_A"])
+        centre = ta["origin"] + (ta["key"] + 0.5) * L
+        domains = []
+        for g in union_find(len(comps), pairs):
+            tiles = sorted({comps[i]["tile"] for i in g})
+            s = centre[tiles] @ k_hat
+            domains.append({"B": mean_basis([(comps[i]["B"], comps[i]["w"]) for i in g]),
+                            "comps": g, "tiles": tiles, "w": float(sum(comps[i]["w"] for i in g)),
+                            "n_atoms": int(sum(ta["count"][t] for t in tiles)),
+                            "extent_A": float(s.max() - s.min() + L),
+                            "S_mean": float(np.mean([comps[i]["S"] for i in g]))})
+        def same_family(i, j):
+            # a domain of at most merge_tiles tiles (a minority component of
+            # boundary tiles, fitted from few atoms) joins a matching family
+            # within merge_loose, also when it saw only a sublattice of it;
+            # larger domains within tol_rel
+            Bi, Bj = domains[i]["B"], domains[j]["B"]
+            small_i = len(domains[i]["tiles"]) <= int(sp["merge_tiles"])
+            small_j = len(domains[j]["tiles"]) <= int(sp["merge_tiles"])
+            loose = max(tol_rel, float(sp["merge_loose"]))
+            mt = self._lattice_match(Bi, Bj, tol_int=0.25)
+            if mt is not None:
+                return mt[1] <= (loose if (small_i or small_j) else tol_rel)
+            for Ba, Bb, small in ((Bi, Bj, small_i), (Bj, Bi, small_j)):
+                if small:
+                    C = Ba @ np.linalg.inv(Bb)
+                    Ci = np.round(C)
+                    if (np.max(np.abs(C - Ci)) < 0.1 and abs(np.linalg.det(Ci)) > 1.5
+                            and np.linalg.norm(Ba - Ci @ Bb) / np.linalg.norm(Ba) <= loose):
+                        return True
+            return False
+
+        fam_pairs = [(i, j) for i in range(len(domains)) for j in range(i + 1, len(domains)) if same_family(i, j)]
+        families = []
+        for fi, g in enumerate(union_find(len(domains), fam_pairs)):
+            for di in g:
+                domains[di]["family"] = fi
+            tiles = sorted({t for di in g for t in domains[di]["tiles"]})
+            s = centre[tiles] @ k_hat
+            # the basis averages the members within tol_rel of the heaviest; members
+            # merged under merge_loose join the family but do not pull its lattice
+            ref = domains[max(g, key=lambda di: domains[di]["w"])]["B"]
+            tight = [di for di in g if (lambda mt: mt is not None and mt[1] <= tol_rel)(
+                self._lattice_match(domains[di]["B"], ref, tol_int=0.25))]
+            families.append({"B": mean_basis([(domains[di]["B"], domains[di]["w"]) for di in tight]),
+                             "domains": g, "tiles": tiles, "extent_A": float(s.max() - s.min() + L),
+                             "source": "atoms"})
+        comp_dom = {}
+        for di, d in enumerate(domains):
+            for ci in d["comps"]:
+                comp_dom[ci] = (di, d["family"])
+        tile_comps = [[comp_dom[ci] for ci in by_tile.get(t, [])] for t in range(nt)]
+        r_e_A = 2.81794092e-5
+        rng = np.random.default_rng(0)
+        for fi, fam in enumerate(families):
+            pure = [t for t in fam["tiles"] if tile_comps[t] and all(f == fi for _, f in tile_comps[t])]
+            use = list(pure or fam["tiles"])
+            rng.shuffle(use)
+            P, Sp, n_tot = [], [], 0
+            for t in use:
+                if n_tot >= int(sp["fam_max_atoms"]):
+                    break
+                P.append(ta["pos"][t])
+                Sp.append(ta["spc"][t])
+                n_tot += ta["pos"][t].shape[0]
+            P = np.concatenate(P) if P else np.zeros((0, 3))
+            fam["centre"] = P.mean(axis=0) if P.size else np.zeros(3)
+            fam["pos"] = P - fam["centre"]
+            fam["spc"] = np.concatenate(Sp) if Sp else np.zeros(0, dtype=str)
+            labs, cnts = np.unique(fam["spc"], return_counts=True)
+            f_mean = (sum(abs(self._f_complex(str(el), 0.0)) * c for el, c in zip(labs, cnts))
+                      / max(int(cnts.sum()), 1)) if labs.size else 0.0
+            n_med = float(np.median(dens[use])) if len(use) else 0.0
+            fam["chi0"] = r_e_A * lam_A ** 2 / np.pi * n_med * f_mean
+            fam["B_tiles"] = fam["B"]
+            fam["B"], fam["refine"] = self._refine_family_basis(fam["B"], fam["pos"], fam["spc"], f0z, xp)
+        if sp.get("refine_all_atoms", True):
+            self._refine_families_all_atoms(sample, stage, ta, families, tile_comps, f0z, xp)
+        out_tiles = dict(ta)
+        out_tiles.pop("pos")
+        out_tiles.pop("spc")
+        out_tiles.update({"comps": tile_comps, "n_confirmed": n_conf})
+        res = {"tiles": out_tiles, "domains": domains, "families": families, "tol_rel": tol_rel,
+               "t_s": time.time() - t0, "n_tiles_lattice": int(sum(1 for c in tile_comps if c)),
+               "n_tiles_searched": int(sum(1 for t in range(nt) if ta["pos"][t].shape[0] >= int(sp["min_atoms"])))}
+        self._log("normal", f"[beam] domain discovery: {nt} tiles, {res['n_tiles_lattice']} indexed, "
+                            f"{len(domains)} domain(s) in {len(families)} lattice famil"
+                            f"{'y' if len(families) == 1 else 'ies'}, {res['t_s']:.1f} s")
+        return res
+
+    def _refine_families_all_atoms(self, sample, stage, ta, families, tile_comps, f0z, xp, n_iter=2):
+        """
+        Family bases refined on all atoms of their single-family tiles: Newton
+        steps to the maxima of the f0(0)-weighted lattice sums of the
+        reflections chosen by _refine_family_basis, one pass over the chunks
+        per step (n_iter + 1 passes), then B by least squares.  Sub-box samples
+        give G to ~1e-7 relative on generated samples whose lattice is not
+        uniform at that level; this gives the best-fit lattice of all the
+        family's atoms.  A family keeps its basis unless every |S| rises.
+        """
+        todo = [fi for fi, f in enumerate(families) if (f.get("refine") or {}).get("refined")]
+        if not todo:
+            return
+        # interior tiles only: a tile's sub-box may hold one family while the rest
+        # of the tile holds a boundary, so its neighbours must hold that family too
+        kmap = {tuple(int(v) for v in ta["key"][t]): t for t in range(len(tile_comps))}
+        tile_fam = np.full(len(tile_comps), -1, dtype=np.int64)
+        for t, c in enumerate(tile_comps):
+            fs = {f for _, f in c}
+            if len(fs) != 1:
+                continue
+            f0_ = next(iter(fs))
+            kt = ta["key"][t]
+            ok_ = True
+            for d in itertools.product((-1, 0, 1), repeat=3):
+                t2 = kmap.get((int(kt[0]) + d[0], int(kt[1]) + d[1], int(kt[2]) + d[2]))
+                if t2 is not None and tile_comps[t2] and {f for _, f in tile_comps[t2]} != {f0_}:
+                    ok_ = False
+                    break
+            if ok_:
+                tile_fam[t] = f0_
+        todo = [fi for fi in todo if np.any(tile_fam == fi)]
+        if not todo:
+            return
+        R = np.asarray(stage.rotation, np.float64)
+        T = np.asarray(stage.translation, np.float64)
+        L, origin = float(ta["tile_A"]), np.asarray(ta["origin"], np.float64)
+        n_t, strides, codes = ta["n_t"], ta["strides"], ta["codes"]
+        H = {fi: np.asarray(families[fi]["refine"]["hkl"], np.float64) for fi in todo}
+        G = {fi: H[fi] @ families[fi]["B"] for fi in todo}
+        ctr = {fi: np.asarray(families[fi]["centre"], np.float64) for fi in todo}
+        step = {fi: 0.25 / max(float(families[fi].get("extent_A") or L), 1.0) for fi in todo}
+        pairs = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]
+        h = self._to_host
+        S_first = {}
+        for it in range(int(n_iter) + 1):
+            acc = {fi: [np.zeros(len(H[fi]), complex), np.zeros((3, len(H[fi])), complex),
+                        np.zeros((6, len(H[fi])), complex), 0.0] for fi in todo}
+            for cid in range(1, int(sample.chunk_total or 0) + 1):
+                pos = sample.load_chunk_positions(cid, use_gpu=False)
+                if pos is None or len(pos) == 0:
+                    continue
+                p = np.asarray(pos, np.float64) @ R.T + T
+                k = np.clip(np.floor((p - origin) / L).astype(np.int64), 0, n_t - 1) @ strides
+                fa = tile_fam[np.clip(np.searchsorted(codes, k), 0, len(codes) - 1)]
+                fa[codes[np.clip(np.searchsorted(codes, k), 0, len(codes) - 1)] != k] = -1
+                if not np.any(np.isin(fa, todo)):
+                    continue
+                labs, inv = np.unique(np.asarray(sample.load_chunk_species(cid, use_gpu=False)).astype(str),
+                                      return_inverse=True)
+                W = np.array([float(f0z.get(str(el), 1.0)) for el in labs])[inv.ravel()]
+                for fi in todo:
+                    sel = np.flatnonzero(fa == fi)
+                    for a0 in range(0, sel.size, 2_000_000):
+                        s_ = sel[a0:a0 + 2_000_000]
+                        X = xp.asarray(p[s_] - ctr[fi])
+                        w = xp.asarray(W[s_])[:, None] * xp.exp(-2j * np.pi * (X @ xp.asarray(G[fi].T)))
+                        acc[fi][0] += h(w.sum(axis=0))
+                        acc[fi][1] += h(X.T @ w)
+                        acc[fi][2] += h(xp.stack([(X[:, i] * X[:, j]) @ w for i, j in pairs]))
+                        acc[fi][3] += float(W[s_].sum())
+                        del X, w
+            for fi in todo:
+                S0, S1, S2, W0 = acc[fi]
+                if it == 0:
+                    S_first[fi] = np.abs(S0) / max(W0, 1e-300)
+                if it == int(n_iter):
+                    S_last = np.abs(S0) / max(W0, 1e-300)
+                    fam = families[fi]
+                    fam["refine"]["all_atoms_S_before"] = S_first[fi].tolist()
+                    fam["refine"]["all_atoms_S_after"] = S_last.tolist()
+                    if W0 > 0 and np.all(S_last >= S_first[fi] - 1e-12):
+                        Bn = np.linalg.lstsq(H[fi], G[fi], rcond=None)[0]
+                        fam["refine"]["all_atoms_dB_rel"] = float(np.linalg.norm(Bn - fam["B"]) / np.linalg.norm(fam["B"]))
+                        fam["B"] = Bn
+                        fam["refine"]["all_atoms"] = True
+                    else:
+                        fam["refine"]["all_atoms"] = False
+                    continue
+                if W0 <= 0:
+                    continue
+                grad = 4.0 * np.pi * np.imag(np.conj(S0)[None, :] * S1)
+                full = np.empty((3, 3, len(S0)), dtype=np.complex128)
+                for q, (i, j) in enumerate(pairs):
+                    full[i, j] = S2[q]
+                    full[j, i] = S2[q]
+                Hm = np.moveaxis(8.0 * np.pi ** 2 * np.real(S1[:, None, :] * np.conj(S1)[None, :, :]
+                                                            - np.conj(S0)[None, None, :] * full), 2, 0)
+                neg = np.linalg.eigvalsh(Hm).max(axis=1) < 0.0
+                d = np.zeros_like(G[fi])
+                if neg.any():
+                    d[neg] = -np.linalg.solve(Hm[neg], grad.T[neg][..., None])[..., 0]
+                G[fi] = G[fi] + np.clip(d, -step[fi], step[fi])
+
+    def _refine_family_basis(self, B, P, spc, f0z, xp, n_refl=6, s_min=0.3):
+        """
+        Basis of a lattice family refined on all its sampled atoms (the tiles'
+        mean carries the ~1e-7 noise of single sub-boxes): the n_refl
+        strongest lattice vectors with |h_i| <= 2 and |S| / S(0) >= s_min,
+        f0(0)-weighted, refined by _refine_lattice_peaks, then B by least
+        squares.  Kept only with three non-coplanar reflections and a refined
+        |S| not below the starting one.
+
+        Returns (B, info dict).
+        """
+        B = np.asarray(B, np.float64)
+        if P.shape[0] < 100:
+            return B, {"refined": False, "reason": "too few atoms"}
+        labs, inv = np.unique(spc, return_inverse=True)
+        W = np.array([float(f0z.get(str(el), 1.0)) for el in labs])[inv.ravel()]
+        H = np.stack(np.meshgrid(*[np.arange(-2, 3)] * 3, indexing="ij"), -1).reshape(-1, 3)
+        H = H[[tuple(h) > (0, 0, 0) for h in H.tolist()]]            # one of each +-h pair
+        G = H[:, 0:1] * B[0] + H[:, 1:2] * B[1] + H[:, 2:3] * B[2]
+        X = xp.asarray(P)
+        Wg = xp.asarray(W)
+        S = np.abs(self._to_host((Wg[:, None] * xp.exp(-2j * np.pi * (X @ xp.asarray(G.T)))).sum(axis=0))) / W.sum()
+        # strongest first, shorter first among equals (a static lattice has |S| ~ 1
+        # everywhere); a non-coplanar triple before the rest
+        order = []
+        for i in np.lexsort((np.linalg.norm(G, axis=1), -np.round(S, 3))):
+            if S[i] < s_min or len(order) >= int(n_refl):
+                continue
+            if len(order) >= 3 or np.linalg.matrix_rank(H[order + [int(i)]].astype(float)) == len(order) + 1:
+                order.append(int(i))
+        if len(order) < 3:
+            return B, {"refined": False, "reason": "fewer than 3 strong non-coplanar reflections"}
+        ext = float(np.max(np.ptp(P, axis=0)))
+        Gr, Sr = self._refine_lattice_peaks(P, W, G[order], 0.25 / max(ext, 1.0), xp, n_iter=6)
+        if np.any(Sr < S[order] - 1e-9):
+            return B, {"refined": False, "reason": "refinement lowered |S|"}
+        Bn = np.linalg.lstsq(H[order].astype(float), Gr, rcond=None)[0]
+        return Bn, {"refined": True, "hkl": H[order].tolist(), "S_before": S[order].tolist(), "S_after": Sr.tolist(),
+                    "dB_rel": float(np.linalg.norm(Bn - B) / np.linalg.norm(B)),
+                    "resid_A": float(np.abs(Gr - H[order] @ Bn).max())}
+
+    def _crystal_families(self, stage, crystals):
+        """Lattice families of Crystal objects: conventional reciprocal basis (as _auto_select_beams), exact F_G."""
+        lam_A = float(self._wavelength) * 1e10
+        R_stage = np.asarray(stage.rotation, dtype=np.float64)
+        f0db = self.parse_f0_db_all('f0_WaasKirf.dat')
+        f12db = self.parse_f1f2_db_all('f1f2_CromerLiberman.dat')
+        fams = []
+        for cr in crystals:
+            lat_lab = R_stage @ np.asarray(cr.lattice_matrix_conventional, dtype=np.float64).T
+            V = float(cr.lattice_volume_conventional)
+            recip = np.zeros((3, 3), dtype=np.float64)
+            for i in range(3):
+                recip[i] = np.cross(lat_lab[:, (i + 1) % 3], lat_lab[:, (i + 2) % 3]) / V
+            frac = np.asarray(cr._lattice_atom_fractional_conventional, dtype=np.float64)
+            spc = [str(s) for s in cr._species_conventional]
+            wk = np.array([np.asarray(f0db[s], dtype=np.float64) for s in spc])
+            anom = np.array([complex(self.anomalous_term(self._energy, f12db[s])) if s in f12db else 0j
+                             for s in spc])
+
+            def F_fn(H, gmag, wk=wk, anom=anom, frac=frac):
+                ss = (0.5 * np.asarray(gmag, np.float64)[:, None]) ** 2
+                f0 = wk[None, :, 5] + np.sum(wk[None, :, :5] * np.exp(-wk[None, :, 6:11] * ss[..., None]), axis=2)
+                ph = np.exp(-2j * np.pi * (np.asarray(H, np.float64) @ frac.T))
+                return np.sum((f0 + anom[None, :]) * ph, axis=1)
+
+            F0 = abs(F_fn(np.zeros((1, 3)), np.zeros(1))[0])
+            fams.append({"B": recip, "source": "crystal", "crystal": cr, "F_fn": F_fn, "F0": F0,
+                         "chi0": 2.8179403262e-5 * lam_A * lam_A / (np.pi * V) * F0, "extent_A": None,
+                         "domains": [], "tiles": []})
+        return fams
+
+    def _adaptive_families(self, sample, stage, sp):
+        """Domain table: discovery (memoised per sample, stage and settings) or sp['domains'] crystals."""
+        doms = sp.get("domains", "auto")
+        if doms is not None and not isinstance(doms, str):
+            return {"families": self._crystal_families(stage, list(doms)), "domains": [], "tiles": None,
+                    "source": "crystals", "t_s": 0.0}
+        key = (id(sample), int(sample.chunk_total or 0), getattr(sample, "path", None),
+               repr(getattr(sample, "temp_params", None)),
+               np.asarray(stage.rotation, np.float64).tobytes(), np.asarray(stage.translation, np.float64).tobytes(),
+               float(self._wavelength), float(getattr(self, "_beam_du", 0.0) or 0.0),
+               float(getattr(self, "_beam_dv", 0.0) or 0.0),
+               tuple(sorted((k, v) for k, v in sp.items() if k in (
+                   "tile_A", "sub_A", "grid_A", "n_peaks", "s_min", "min_atoms", "phi_max", "fam_max_atoms",
+                   "merge_tiles", "merge_loose", "refine_all_atoms"))))
+        memo = getattr(self, "_domain_memo", None)
+        if memo is None:
+            memo = self._domain_memo = {}
+        if key not in memo:
+            if len(memo) >= 4:
+                memo.pop(next(iter(memo)))
+            memo[key] = dict(self._discover_domains(sample, stage, sp), source="atoms")
+        return memo[key]
+
+    def _family_F_ratio(self, fam, H, G, batch=32):
+        """|F_G / F_0| of a family: crystal basis, or the f-weighted lattice sum of its sampled atoms."""
+        G = np.asarray(G, np.float64).reshape(-1, 3)
+        gm = np.linalg.norm(G, axis=1)
+        if fam.get("source") == "crystal":
+            return np.abs(fam["F_fn"](H, gm)) / max(fam["F0"], 1e-300)
+        P, spc = fam["pos"], fam["spc"]
+        if P.shape[0] == 0:
+            return np.ones(G.shape[0])
+        xp = self._array_module()
+        labs, inv = np.unique(spc, return_inverse=True)
+        inv = inv.ravel()
+        f0 = np.array([self._f_complex(str(el), 0.0) for el in labs])
+        S0 = abs(np.sum(f0[inv]))
+        X = xp.asarray(P)
+        code = xp.asarray(inv)
+        out = np.zeros(G.shape[0])
+        for b0 in range(0, G.shape[0], batch):
+            Gb = G[b0:b0 + batch]
+            ftab = xp.asarray(np.array([[self._f_complex(str(el), float(g)) for g in gm[b0:b0 + batch]]
+                                        for el in labs]))
+            w = ftab[code] * xp.exp(-2j * np.pi * (X @ xp.asarray(Gb.T)))
+            out[b0:b0 + batch] = np.abs(self._to_host(w.sum(axis=0)))
+        return out / max(S0, 1e-300)
+
+    def _adaptive_candidates(self, fams, beams, sp, pitch):
+        """
+        Channels k_c = k_n + 2 pi G for every beam n and every G of every lattice
+        family with 0 < |G| <= 2 / lambda whose carrier does not merge with an
+        existing beam (|k_c - k_m| pitch > phi_max).  Kept when the bound on the
+        Born parameter, min(k |chi_G| / (|gamma_c| |dc_c|), k |chi_G| t / (2 |gamma_c|)),
+        reaches b_screen; |chi_G| = chi_0 |F_G / F_0| >= chi_0 F_min (t the
+        family's extent along the beam).  dc_c is the excitation-error rate
+        along the march axis, backward root for gamma_c < 0.  Channels with the
+        same parent and carrier are listed once.
+
+        Returns list of dicts: parent, family, hkl (family basis), G_rel, G
+        (total, 1/A lab), k, gamma, dc, F_ratio, chi, bound, direction
+        ("forward", "backward" or "grazing").
+        """
+        lam_A = float(self._wavelength) * 1e10
+        kA = 2.0 * np.pi / lam_A
+        k_hat = np.asarray(self._direction, dtype=np.float64)
+        k_hat = k_hat / np.linalg.norm(k_hat)
+        gmin, b_scr, phi = float(sp["gamma_min"]), float(sp["b_screen"]), float(sp["phi_max"])
+        Gmax = 2.0 / lam_A
+        kb = np.array([np.asarray(b["k"], np.float64) for b in beams])
+        out = []
+        for fi, fam in enumerate(fams):
+            B = np.asarray(fam["B"], np.float64)
+            hm = np.ceil(Gmax * np.linalg.norm(np.linalg.inv(B).T, axis=1)).astype(np.int64)
+            H = np.stack(np.meshgrid(*[np.arange(-h, h + 1) for h in hm], indexing="ij"), -1).reshape(-1, 3)
+            G = H[:, 0:1] * B[0] + H[:, 1:2] * B[1] + H[:, 2:3] * B[2]
+            gm = np.linalg.norm(G, axis=1)
+            sel = (gm > 1e-9) & (gm <= Gmax)
+            H, G = H[sel], G[sel]
+            chi0 = float(fam["chi0"])
+            t_f = float(fam["extent_A"]) if fam.get("extent_A") else np.inf
+            rows = []
+            for n in range(len(beams)):
+                kc = kb[n][None, :] + 2.0 * np.pi * G
+                kax = kc @ k_hat
+                kt2 = np.einsum("ij,ij->i", kc, kc) - kax * kax
+                gam = kax / kA
+                root = np.sqrt(np.maximum(kA * kA - kt2, 0.0))
+                dc = np.where(gam >= 0.0, root - kax, -root - kax)
+                ga = np.maximum(np.abs(gam), gmin)
+                bnd = np.minimum(kA * 1.5 * chi0 / (ga * np.maximum(np.abs(dc), 1e-30)),
+                                 kA * 1.5 * chi0 * t_f / (2.0 * ga))
+                dist = np.min(np.linalg.norm(kc[:, None, :] - kb[None, :, :], axis=2), axis=1)
+                for i in np.flatnonzero((bnd >= b_scr) & (dist * pitch > phi)).tolist():
+                    rows.append((n, i, kc[i], float(gam[i]), float(dc[i]), float(ga[i])))
+            if not rows:
+                continue
+            ui = np.unique([r[1] for r in rows])
+            Fr = np.zeros(H.shape[0])
+            Fr[ui] = self._family_F_ratio(fam, H[ui], G[ui])
+            for n, i, kc, gam, dc, ga in rows:
+                if Fr[i] < float(sp["F_min"]):
+                    continue
+                chi = chi0 * Fr[i]
+                bnd = min(kA * chi / (ga * max(abs(dc), 1e-30)), kA * chi * t_f / (2.0 * ga))
+                if bnd < b_scr:
+                    continue
+                out.append({"parent": n, "family": fi, "hkl": tuple(int(v) for v in H[i]),
+                            "G_rel": G[i].copy(), "G": np.asarray(beams[n]["G"], np.float64) + G[i],
+                            "k": kc.copy(), "gamma": gam, "dc": dc, "F_ratio": float(Fr[i]), "chi": float(chi),
+                            "bound": float(bnd),
+                            "direction": "forward" if gam > gmin else ("backward" if gam < -gmin else "grazing")})
+        out.sort(key=lambda c: -c["bound"])
+        uniq = []
+        for c in out:
+            if not any(u["parent"] == c["parent"] and np.linalg.norm(u["k"] - c["k"]) * pitch <= phi for u in uniq):
+                uniq.append(c)
+        return uniq
+
+    def _adaptive_screen(self, sample, stage, cache, cands, batch_atoms=500_000, batch_cands=16):
+        """
+        First-order amplitude of each candidate channel along every beam-grid
+        column, driven by the stored pass-1 envelope of its parent n:
+            a_c = (k / 2 |gamma_c|) (r_e lambda^2 / (pi du dv))
+                  |sum_j w_j f_j(|G|) exp(-2 pi i G.r_j - i dc_c s_j) E_n(r_j)|,
+        w_j the bilinear weight of atom j on the column, s_j its depth.  Sets
+        cand["b_abs"] = max a_c and cand["b"] = b_abs / max |E_n| in place.
+        """
+        if not cands:
+            return cands
+        lam_A = float(self._wavelength) * 1e10
+        kA = 2.0 * np.pi / lam_A
+        k_hat = np.asarray(self._direction, dtype=np.float64)
+        k_hat = k_hat / np.linalg.norm(k_hat)
+        store = cache["env_store"]
+        edges = np.asarray(cache["edges_A"], dtype=np.float64)
+        n_final = int(cache["n_final"])
+        periodic = bool(cache.get("periodic", False))
+        s0 = float(cache["depth_bounds"][0])
+        NyB, NzB = int(self._beam_Ny), int(self._beam_Nz)
+        NG = NyB * NzB
+        M = int(store.shape[1])
+        maxE = np.zeros(M)
+        for bnd in range(int(store.shape[0])):
+            maxE = np.maximum(maxE, np.abs(np.asarray(store[bnd])).reshape(M, -1).max(axis=1))
+        nc = len(cands)
+        Gc = np.array([c["G_rel"] for c in cands], dtype=np.float64)
+        gmag = np.linalg.norm(Gc, axis=1)
+        dcv = np.array([c["dc"] for c in cands], dtype=np.float64)
+        par = np.array([c["parent"] for c in cands], dtype=np.int64)
+        acc_re = cp.zeros(nc * NG, dtype=cp.float64)
+        acc_im = cp.zeros(nc * NG, dtype=cp.float64)
+        R = np.asarray(stage.rotation, np.float64)
+        T = np.asarray(stage.translation, np.float64)
+        kh_g = cp.asarray(k_hat)
+        for cid in range(1, int(sample.chunk_total or 0) + 1):
+            tbls = self._build_atom_table_for_multislice(sample, stage, edges, n_final, only_chunks=[cid],
+                                                         keep_order=True)
+            if tbls is None or cid not in tbls:
+                continue
+            tbl = tbls[cid]
+            N = int(tbl["N_total"])
+            if N == 0:
+                continue
+            amps = self._sample_envelopes_from_store(store, tbl, n_final, NyB, NzB, M, periodic=periodic)
+            p64 = (np.asarray(sample.load_chunk_positions(cid, use_gpu=False), np.float64) @ R.T + T)[tbl["order"]]
+            labs, inv = np.unique(np.asarray(tbl["all_spc"]).astype(str), return_inverse=True)
+            ftab = cp.asarray(np.array([[self._f_complex(str(el), float(g)) for g in gmag] for el in labs]))
+            code = cp.asarray(inv.ravel())
+            iu = cp.asarray(tbl["iu_int"]).astype(cp.int64)
+            iv = cp.asarray(tbl["iv_int"]).astype(cp.int64)
+            fu = cp.asarray(tbl["iu_frac"], dtype=cp.float64)
+            fv = cp.asarray(tbl["iv_frac"], dtype=cp.float64)
+            nodes = []
+            for du_, dv_, wgt in ((0, 0, (1 - fu) * (1 - fv)), (1, 0, fu * (1 - fv)),
+                                  (0, 1, (1 - fu) * fv), (1, 1, fu * fv)):
+                ii, jj = iu + du_, iv + dv_
+                if periodic:
+                    nodes.append(((ii % NyB) * NzB + (jj % NzB), wgt, None))
+                else:
+                    ok = (ii >= 0) & (ii < NyB) & (jj >= 0) & (jj < NzB)
+                    nodes.append((cp.where(ok, ii * NzB + jj, 0), wgt, ok))
+            del iu, iv, fu, fv
+            for a0 in range(0, N, int(batch_atoms)):
+                a1 = min(N, a0 + int(batch_atoms))
+                pg = cp.asarray(p64[a0:a1])
+                sg = pg @ kh_g - s0
+                for c0 in range(0, nc, int(batch_cands)):
+                    c1 = min(nc, c0 + int(batch_cands))
+                    ph = (-2.0 * np.pi) * (pg @ cp.asarray(Gc[c0:c1].T)) - sg[:, None] * cp.asarray(dcv[c0:c1])[None, :]
+                    w = cp.exp(1j * ph) * ftab[code[a0:a1]][:, c0:c1] * amps[a0:a1][:, cp.asarray(par[c0:c1])]
+                    cidx = cp.arange(c0, c1, dtype=cp.int64)[None, :] * NG
+                    for flat, wgt, ok in nodes:
+                        v = w * wgt[a0:a1, None]
+                        idx = flat[a0:a1, None] + cidx
+                        if ok is not None:
+                            v = cp.where(ok[a0:a1, None], v, 0.0)
+                        cupyx.scatter_add(acc_re, idx.ravel(), v.real.ravel())
+                        cupyx.scatter_add(acc_im, idx.ravel(), v.imag.ravel())
+                    del ph, w
+                del pg, sg
+            del amps, nodes, ftab, code, p64, tbl, tbls
+            cp.get_default_memory_pool().free_all_blocks()
+        amax = cp.asnumpy(cp.sqrt(acc_re * acc_re + acc_im * acc_im).reshape(nc, NG).max(axis=1))
+        del acc_re, acc_im
+        pref = 2.81794092e-5 * lam_A * lam_A / (np.pi * float(self._beam_du) * float(self._beam_dv))
+        for i, c in enumerate(cands):
+            ga = max(abs(c["gamma"]), 1e-12)
+            c["b_abs"] = float(kA / (2.0 * ga) * pref * amax[i])
+            c["b"] = float(c["b_abs"] / max(maxE[c["parent"]], 1e-300))
+            c["max_E_parent"] = float(maxE[c["parent"]])
+        return cands
+
+    def _adaptive_dynamical(self, sample, detector, stage, spec, call_kw):
+        """
+        Closure loop of the adaptive beam set (adaptive_beams_plan.md 3.5).
+
+        1. lattice families (_discover_domains, or spec['domains'] crystals);
+        2. pass 1 with the current beams (pass1_only);
+        3. candidates on every beam's Ewald sphere in every family
+           (_adaptive_candidates), screened by the first-order amplitude driven
+           by the stored parent envelope (_adaptive_screen); forward channels
+           with b >= b_add and b_abs >= b_abs_min join, strongest first, one per
+           carrier;
+        4. repeat 2-3 until none joins (caps max_iter, max_beams, reported).
+        Pass 2 runs on the last pass-1 store.  Backward (Bragg-case) and grazing
+        channels stay first order.  diagnostics['adaptive_beams'] holds the
+        domain table, beam tree, candidates per iteration, b_max_excluded and
+        sum_b2_excluded (last screen), and times.
+        """
+        sp = dict(self.ADAPTIVE_DEFAULTS)
+        if isinstance(spec, dict):
+            unknown = sorted(set(spec) - set(sp))
+            if unknown:
+                raise KeyError(f"unknown adaptive_beams settings {unknown}; known: {sorted(sp)}")
+            sp.update(spec)
+        t0 = time.time()
+        kw = dict(call_kw)
+        user_cache = kw.pop("pass1_cache", None)
+        pass1_only = bool(kw.pop("pass1_only", False))
+        user_diag = kw.pop("diagnostics", None)
+        g_init = kw.pop("g_vectors", None)
+        for k in ("M", "crystal", "extend_beams", "adaptive_beams"):
+            kw.pop(k, None)
+        lam_A = float(self._wavelength) * 1e10
+        kA = 2.0 * np.pi / lam_A
+        k_hat = np.asarray(self._direction, dtype=np.float64)
+        k_hat = k_hat / np.linalg.norm(k_hat)
+        pitch = float(max(float(self._beam_du), float(self._beam_dv)))
+        phi = float(sp["phi_max"])
+
+        dom = self._adaptive_families(sample, stage, sp)
+        fams = dom["families"]
+        t_disc = time.time() - t0
+        beams = [{"index": 0, "parent": None, "family": None, "hkl": (0, 0, 0), "G": np.zeros(3),
+                  "k": kA * k_hat, "b": None, "b_abs": None, "iteration": 0}]
+        for g in (g_init or []):
+            g = np.asarray(g, np.float64)
+            beams.append({"index": len(beams), "parent": 0, "family": None, "hkl": None, "G": g,
+                          "k": kA * k_hat + 2.0 * np.pi * g, "b": None, "b_abs": None, "iteration": 0,
+                          "given": True})
+        keep_keys = ("store_all", "store_chi", "store_row", "store_atom_amps")
+        iters, cands, cache, d_it, capped = [], [], None, {}, False
+        for it in range(int(sp["max_iter"]) + 1):
+            if cache is not None:
+                self.release_pass1_cache(cache)
+            cache = {}
+            d_it = ({k: user_diag[k] for k in keep_keys if k in user_diag}
+                    if isinstance(user_diag, dict) else {})
+            t1 = time.time()
+            gv = [b["G"] for b in beams[1:]]
+            self.atomic_scattering_dynamical(sample, detector, stage, M=len(beams), g_vectors=(gv or None),
+                                             pass1_cache=cache, pass1_only=True, diagnostics=d_it,
+                                             adaptive_beams=False, extend_beams=False, **kw)
+            t_p1 = time.time() - t1
+            t2 = time.time()
+            cands = self._adaptive_candidates(fams, beams, sp, pitch)
+            self._adaptive_screen(sample, stage, cache, [c for c in cands if c["direction"] != "grazing"])
+            t_scr = time.time() - t2
+            strong = sorted([c for c in cands if c["direction"] == "forward" and c.get("b", 0.0) >= float(sp["b_add"])
+                             and c.get("b_abs", 0.0) >= float(sp["b_abs_min"])], key=lambda c: -c["b"])
+            join = []
+            for c in strong:
+                if not any(np.linalg.norm(c["k"] - j["k"]) * pitch <= phi for j in join):
+                    join.append(c)
+            room = int(sp["max_beams"]) - len(beams)
+            if len(join) > max(room, 0):
+                capped = True
+                join = join[:max(room, 0)]
+            if it == int(sp["max_iter"]) and join:
+                capped = True
+                join = []
+            excl = [c for c in cands if "b" in c and not any(c is j for j in join)]
+            iters.append({"iteration": it, "M": len(beams), "t_pass1_s": t_p1, "t_screen_s": t_scr,
+                          "n_candidates": len(cands), "n_screened": int(sum(1 for c in cands if "b" in c)),
+                          "joined": [{k: c[k] for k in ("parent", "family", "hkl", "b", "b_abs")} for c in join],
+                          "screened": sorted([dict({k: c[k] for k in ("parent", "family", "hkl", "b", "b_abs",
+                                                                      "direction")},
+                                                   joined=any(c is j for j in join)) for c in cands if "b" in c],
+                                             key=lambda r: -r["b"])[:24],
+                          "b_max_excluded": float(max((c["b"] for c in excl), default=0.0))})
+            self._log("normal", f"[beam] adaptive beams, iteration {it}: M = {len(beams)}, "
+                                f"{iters[-1]['n_screened']} channels screened, {len(join)} joined, "
+                                f"b_max_excluded {iters[-1]['b_max_excluded']:.3f} "
+                                f"(pass 1 {t_p1:.1f} s, screen {t_scr:.1f} s)")
+            if not join:
+                break
+            for c in join:
+                beams.append({"index": len(beams), "parent": c["parent"], "family": c["family"], "hkl": c["hkl"],
+                              "G": c["G"], "k": c["k"], "b": c["b"], "b_abs": c["b_abs"], "iteration": it + 1})
+        excl = [c for c in cands if "b" in c]
+        info = {"settings": {k: v for k, v in sp.items() if k != "domains"},
+                "domain_source": dom.get("source"), "discovery": dom, "t_discovery_s": t_disc,
+                "beams": [{k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in b.items()} for b in beams],
+                "iterations": iters, "capped": capped,
+                "excluded": [{k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in c.items()}
+                             for c in excl],
+                "grazing": [{k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in c.items()}
+                            for c in cands if c["direction"] == "grazing"],
+                "b_max_excluded": float(max((c["b"] for c in excl), default=0.0)),
+                "sum_b2_excluded": float(sum(c["b"] ** 2 for c in excl)),
+                "b_screen_bound": float(sp["b_screen"]),
+                "grazing_bound_max": float(max((c["bound"] for c in cands if c["direction"] == "grazing"),
+                                               default=0.0))}
+        if isinstance(user_diag, dict):
+            user_diag.update(d_it)
+            user_diag["adaptive_beams"] = info
+        gv = [b["G"] for b in beams[1:]]
+        try:
+            if pass1_only:
+                return None
+            d2 = ({k: user_diag[k] for k in keep_keys if k in user_diag}
+                  if isinstance(user_diag, dict) else None)
+            res = self.atomic_scattering_dynamical(sample, detector, stage, M=len(beams), g_vectors=(gv or None),
+                                                   pass1_cache=cache, diagnostics=d2,
+                                                   adaptive_beams=False, extend_beams=False, **kw)
+            if isinstance(user_diag, dict):
+                user_diag.update({k: v for k, v in d2.items() if v is not None})
+            info["t_total_s"] = time.time() - t0
+            return res
+        finally:
+            if isinstance(user_cache, dict):
+                user_cache.update(cache)
+            else:
+                self.release_pass1_cache(cache)
+
     @staticmethod
     def release_pass1_cache(cache):
         """Free a filled pass1_cache, including an on-disk envelope store."""
@@ -6412,9 +7549,9 @@ void fluor_depth_sum(const int nd, const int nb,
     # Feature switches and the layered simulation.
     # -------------------------------------------------------------------------
     FEATURES = ("outgoing", "kossel", "diffuse_absorption", "debye_waller_sigma2", "extend_beams",
-                "thermal", "fluorescence", "tds_analytic", "compton")
+                "adaptive_beams", "thermal", "fluorescence", "tds_analytic", "compton")
     _KERNEL_FEATURES = ("outgoing", "kossel", "diffuse_absorption", "debye_waller_sigma2",
-                        "extend_beams")
+                        "extend_beams", "adaptive_beams")
 
     def set_features(self, **kw):
         """
@@ -6427,13 +7564,15 @@ void fluor_depth_sum(const int nd, const int nb,
             diffuse_absorption   optical potential of the sub-grid disorder
             debye_waller_sigma2  Debye-Waller scaling of the pass-1 maps (A^2)
             extend_beams         beam-set extension by a Born check
+            adaptive_beams       beam set from the atoms: domain discovery, Born screen
+                                 on the pass-1 envelopes, closure loop (ADAPTIVE_DEFAULTS)
             thermal              frozen-phonon average over the sample's thermal model
                                  (n_snapshots, seeds, pass1, tds_absorption)
             fluorescence         characteristic lines (atomic_fluorescence arguments)
             tds_analytic         lattice-dynamics TDS (scattering_tds_analytic arguments)
             compton              Compton scattering (scattering_compton arguments)
 
-        atomic_scattering_dynamical reads the first five for its arguments left
+        atomic_scattering_dynamical reads the first six for its arguments left
         at None; simulate() runs all of them.
         """
         unknown = sorted(set(kw) - set(self.FEATURES))
@@ -6614,7 +7753,8 @@ void fluor_depth_sum(const int nd, const int nb,
                                     debye_waller_sigma2=None,
                                     pass1_cache=None,
                                     pass1_only=False,
-                                    extend_beams=None):
+                                    extend_beams=None,
+                                    adaptive_beams=None):
         """
         Atomistic dynamical X-ray scattering via voxelized multi-beam
         multislice with per-atom Lippmann-Schwinger rescattering.
@@ -6771,6 +7911,12 @@ void fluor_depth_sum(const int nd, const int nb,
                 crystals) whose kinematic amplitude over a column exceeds a
                 threshold are added to the beam set (strongly scattering
                 regions, e.g. twins); see ``_extend_beam_set``.  Default None.
+            adaptive_beams (dict, True or None): Beam set from the atoms:
+                lattice domains (no CIF), candidate channels on every beam's
+                Ewald sphere screened by their first-order amplitude, closure
+                loop over pass 1 (``_adaptive_dynamical``; settings
+                ADAPTIVE_DEFAULTS).  M, crystal and extend_beams are ignored;
+                g_vectors seed the set.  Default None.
 
         Beam-grid pitch for M > 1: the chi_g maps are deposited with the
         analytic per-atom phase, so they are envelope quantities and the
@@ -6782,6 +7928,7 @@ void fluor_depth_sum(const int nd, const int nb,
         Returns:
             np.ndarray: Complex64 array of shape (Nz, Ny).
         """
+        call_kw = {k: v for k, v in locals().items() if k not in ("self", "sample", "detector", "stage")}
         M = int(max(1, M))
         use_gpu = bool(use_gpu and (cp is not None))
 
@@ -6815,6 +7962,11 @@ void fluor_depth_sum(const int nd, const int nb,
             debye_waller_sigma2 = F.get("debye_waller_sigma2")
         if extend_beams is None:
             extend_beams = F.get("extend_beams")
+        if adaptive_beams is None:
+            adaptive_beams = F.get("adaptive_beams")
+        if (adaptive_beams is not None and adaptive_beams is not False
+                and not (isinstance(pass1_cache, dict) and "env_store" in pass1_cache)):
+            return self._adaptive_dynamical(sample, detector, stage, adaptive_beams, call_kw)
         abs_m = float(absorption_multiplier)
 
         # ---------------- 1. Depth bounds ----------------------------------
