@@ -4879,6 +4879,10 @@ class beam(logging):
                 chunk_ids   list[int] -- ordered list of populated chunk ids
 
             Returns None if no atoms.
+
+        With the gpu_atom_table speed-up the columns are computed on the
+        current device (``_atom_table_device``), bit-identical to the host
+        build; chunks that do not fit the device budget are built on the host.
         """
         NyB = int(self._beam_Ny)
         NzB = int(self._beam_Nz)
@@ -4891,6 +4895,16 @@ class beam(logging):
         k_hat = (self._direction / np.linalg.norm(self._direction)).astype(np.float32)
         uc = np.float32(self._beam_uc)
         vc = np.float32(self._beam_vc)
+        consts = (e1, e2, inv_du, inv_dv, uc, vc, k_hat)
+        edges64 = np.asarray(edges_A, dtype=np.float64)
+
+        dev = None
+        if getattr(self, "_gpu_atom_table", True) and cp is not None:
+            try:
+                if hardware.gpu_devices():
+                    dev = {"edges": cp.asarray(np.asarray(edges_A)), "edges64": cp.asarray(edges64)}
+            except Exception:
+                dev = None
 
         per_chunk = {}
         chunk_ids = []
@@ -4907,77 +4921,32 @@ class beam(logging):
             pos_lab = pos_host @ stage.rotation.astype(np.float32).T
             pos_lab = pos_lab + stage.translation.astype(np.float32)
 
-            # ---- FP32-robust dot products pos_lab . e1 and pos_lab . e2 ----
-            hx, lx = self._two_prod_fp32(pos_lab[:, 0], e1[0])
-            hy, ly = self._two_prod_fp32(pos_lab[:, 1], e1[1])
-            hz, lz = self._two_prod_fp32(pos_lab[:, 2], e1[2])
-            s1, e_s1 = self._two_sum_fp32(hx, hy)
-            au_high, e_s2 = self._two_sum_fp32(s1, hz)
-            au_low = (e_s1 + e_s2 + lx + ly + lz).astype(np.float32)
-
-            hx2, lx2 = self._two_prod_fp32(pos_lab[:, 0], e2[0])
-            hy2, ly2 = self._two_prod_fp32(pos_lab[:, 1], e2[1])
-            hz2, lz2 = self._two_prod_fp32(pos_lab[:, 2], e2[2])
-            s1v, e_s1v = self._two_sum_fp32(hx2, hy2)
-            av_high, e_s2v = self._two_sum_fp32(s1v, hz2)
-            av_low = (e_s1v + e_s2v + lx2 + ly2 + lz2).astype(np.float32)
-
-            # ---- FP32-robust division au / du_A and av / dv_A ----
-            iu_h_high, iu_h_low = self._two_prod_fp32(au_high, inv_du)
-            iu_total_low = (iu_h_low + au_low * inv_du).astype(np.float32)
-            iu_h_high = (iu_h_high + uc).astype(np.float32)
-
-            iv_h_high, iv_h_low = self._two_prod_fp32(av_high, inv_dv)
-            iv_total_low = (iv_h_low + av_low * inv_dv).astype(np.float32)
-            iv_h_high = (iv_h_high + vc).astype(np.float32)
-
-            # Integer + fractional split (FP32-robust).  Indices stay int32;
-            # voxel-grid sizes never need more.
-            iu_int_h = np.floor(iu_h_high).astype(np.int32)
-            frac_h_u = (iu_h_high - iu_int_h.astype(np.float32)).astype(np.float32)
-            iu_frac = (frac_h_u + iu_total_low).astype(np.float32)
-            wrap_u = np.floor(iu_frac).astype(np.int32)
-            iu_int = (iu_int_h + wrap_u).astype(np.int32)
-            iu_frac = (iu_frac - wrap_u.astype(np.float32)).astype(np.float32)
-
-            iv_int_h = np.floor(iv_h_high).astype(np.int32)
-            frac_h_v = (iv_h_high - iv_int_h.astype(np.float32)).astype(np.float32)
-            iv_frac = (frac_h_v + iv_total_low).astype(np.float32)
-            wrap_v = np.floor(iv_frac).astype(np.int32)
-            iv_int = (iv_int_h + wrap_v).astype(np.int32)
-            iv_frac = (iv_frac - wrap_v.astype(np.float32)).astype(np.float32)
-
-            # Slice index along the beam direction
-            s_vals = (pos_lab[:, 0] * k_hat[0]
-                      + pos_lab[:, 1] * k_hat[1]
-                      + pos_lab[:, 2] * k_hat[2])
-            k_idx = np.clip(
-                np.searchsorted(edges_A, s_vals, side="right") - 1,
-                0, n_final - 1,
-            ).astype(np.int32)
-            # Fractional depth inside the slice, for interpolating the
-            # envelope between the slice entrance and exit fields.
-            e_lo = np.asarray(edges_A, dtype=np.float64)[k_idx]
-            e_hi = np.asarray(edges_A, dtype=np.float64)[k_idx + 1]
-            s_frac = np.clip((s_vals.astype(np.float64) - e_lo)
-                             / np.maximum(e_hi - e_lo, 1e-30), 0.0, 1.0
-                             ).astype(np.float32)
-
-            # Sort THIS chunk's atoms by slice in place; keeps slice atoms
-            # contiguous so the multislice loop can do range slices directly.
-            sort_idx = np.argsort(k_idx, kind='stable')
-            pos_lab = pos_lab[sort_idx]
-            spc_host = np.asarray(spc_host)[sort_idx]
-            iu_int = iu_int[sort_idx]
-            iv_int = iv_int[sort_idx]
-            iu_frac = iu_frac[sort_idx]
-            iv_frac = iv_frac[sort_idx]
-            s_frac = s_frac[sort_idx]
-            k_idx = k_idx[sort_idx]
+            built = self._atom_table_device(pos_lab, consts, dev, n_final) if dev is not None else None
+            if built is not None:
+                cols, sort_idx, counts = built
+                pos_lab = cols["all_pos"]
+                spc_host = np.asarray(spc_host)[sort_idx]
+                iu_int, iv_int = cols["iu_int"], cols["iv_int"]
+                iu_frac, iv_frac, s_frac = cols["iu_frac"], cols["iv_frac"], cols["s_frac"]
+            else:
+                cols = self._atom_table_columns(pos_lab, np, consts, edges_A, edges64, n_final)
+                k_idx = cols["k_idx"]
+                # Sort THIS chunk's atoms by slice in place; keeps slice atoms
+                # contiguous so the multislice loop can do range slices directly.
+                sort_idx = np.argsort(k_idx, kind='stable')
+                pos_lab = pos_lab[sort_idx]
+                spc_host = np.asarray(spc_host)[sort_idx]
+                iu_int = cols["iu_int"][sort_idx]
+                iv_int = cols["iv_int"][sort_idx]
+                iu_frac = cols["iu_frac"][sort_idx]
+                iv_frac = cols["iv_frac"][sort_idx]
+                s_frac = cols["s_frac"][sort_idx]
+                k_idx = k_idx[sort_idx]
+                counts = np.bincount(k_idx, minlength=n_final)
+            del cols
 
             # Per-chunk slice_starts indexing into THIS chunk's arrays.
             chunk_slice_starts = np.zeros(n_final + 1, dtype=np.int64)
-            counts = np.bincount(k_idx, minlength=n_final)
             np.cumsum(counts, out=chunk_slice_starts[1:])
 
             N_chunk = int(pos_lab.shape[0])
@@ -5004,6 +4973,130 @@ class beam(logging):
             "chunk_ids": chunk_ids,
         }
         return per_chunk
+
+    def _atom_table_columns(self, pos_lab, xp, consts, edges, edges64, n_final):
+        """
+        Voxel indices and fractions, slice index and depth fraction of each
+        atom, unsorted, for the host (``xp`` = numpy) and device (``xp`` =
+        cupy) table builds.  Every step is one IEEE operation in the same
+        order on either, so both give the same bits.
+
+        Args:
+            pos_lab: (N, 3) float32 lab-frame positions (A).
+            consts: (e1, e2, inv_du, inv_dv, uc, vc, k_hat), float32.
+            edges: slice edges as given (searchsorted); edges64: float64 copy.
+
+        Returns:
+            dict: iu_int, iv_int, k_idx int32; iu_frac, iv_frac, s_frac float32.
+        """
+        e1, e2, inv_du, inv_dv, uc, vc, k_hat = consts
+        # ---- FP32-robust dot products pos_lab . e1 and pos_lab . e2 ----
+        hx, lx = self._two_prod_fp32(pos_lab[:, 0], e1[0])
+        hy, ly = self._two_prod_fp32(pos_lab[:, 1], e1[1])
+        hz, lz = self._two_prod_fp32(pos_lab[:, 2], e1[2])
+        s1, e_s1 = self._two_sum_fp32(hx, hy)
+        au_high, e_s2 = self._two_sum_fp32(s1, hz)
+        au_low = (e_s1 + e_s2 + lx + ly + lz).astype(np.float32)
+
+        hx2, lx2 = self._two_prod_fp32(pos_lab[:, 0], e2[0])
+        hy2, ly2 = self._two_prod_fp32(pos_lab[:, 1], e2[1])
+        hz2, lz2 = self._two_prod_fp32(pos_lab[:, 2], e2[2])
+        s1v, e_s1v = self._two_sum_fp32(hx2, hy2)
+        av_high, e_s2v = self._two_sum_fp32(s1v, hz2)
+        av_low = (e_s1v + e_s2v + lx2 + ly2 + lz2).astype(np.float32)
+
+        # ---- FP32-robust division au / du_A and av / dv_A ----
+        iu_h_high, iu_h_low = self._two_prod_fp32(au_high, inv_du)
+        iu_total_low = (iu_h_low + au_low * inv_du).astype(np.float32)
+        iu_h_high = (iu_h_high + uc).astype(np.float32)
+
+        iv_h_high, iv_h_low = self._two_prod_fp32(av_high, inv_dv)
+        iv_total_low = (iv_h_low + av_low * inv_dv).astype(np.float32)
+        iv_h_high = (iv_h_high + vc).astype(np.float32)
+
+        # Integer + fractional split (FP32-robust).  Indices stay int32;
+        # voxel-grid sizes never need more.
+        iu_int_h = xp.floor(iu_h_high).astype(np.int32)
+        frac_h_u = (iu_h_high - iu_int_h.astype(np.float32)).astype(np.float32)
+        iu_frac = (frac_h_u + iu_total_low).astype(np.float32)
+        wrap_u = xp.floor(iu_frac).astype(np.int32)
+        iu_int = (iu_int_h + wrap_u).astype(np.int32)
+        iu_frac = (iu_frac - wrap_u.astype(np.float32)).astype(np.float32)
+
+        iv_int_h = xp.floor(iv_h_high).astype(np.int32)
+        frac_h_v = (iv_h_high - iv_int_h.astype(np.float32)).astype(np.float32)
+        iv_frac = (frac_h_v + iv_total_low).astype(np.float32)
+        wrap_v = xp.floor(iv_frac).astype(np.int32)
+        iv_int = (iv_int_h + wrap_v).astype(np.int32)
+        iv_frac = (iv_frac - wrap_v.astype(np.float32)).astype(np.float32)
+
+        # Slice index along the beam direction
+        s_vals = (pos_lab[:, 0] * k_hat[0]
+                  + pos_lab[:, 1] * k_hat[1]
+                  + pos_lab[:, 2] * k_hat[2])
+        k_idx = xp.clip(
+            xp.searchsorted(edges, s_vals, side="right") - 1,
+            0, n_final - 1,
+        ).astype(np.int32)
+        # Fractional depth inside the slice, for interpolating the
+        # envelope between the slice entrance and exit fields.
+        e_lo = edges64[k_idx]
+        e_hi = edges64[k_idx + 1]
+        s_frac = xp.clip((s_vals.astype(np.float64) - e_lo)
+                         / xp.maximum(e_hi - e_lo, 1e-30), 0.0, 1.0
+                         ).astype(np.float32)
+        return {"iu_int": iu_int, "iv_int": iv_int, "iu_frac": iu_frac,
+                "iv_frac": iv_frac, "s_frac": s_frac, "k_idx": k_idx}
+
+    def _atom_table_device(self, pos_lab, consts, dev, n_final, block=1 << 21):
+        """
+        One chunk's table columns on the current device, sorted by slice
+        (stable, as the host build), returned as host arrays.
+
+        Args:
+            pos_lab: (N, 3) float32 lab-frame positions (A), host.
+            dev: device copies of the slice edges ("edges", "edges64").
+            block: atoms per column pass (bounds the temporaries, ~200 B each).
+
+        Returns:
+            tuple or None: (columns all_pos, iu_int, iv_int, iu_frac, iv_frac,
+            s_frac; stable sort order; atoms per slice), or None when the
+            chunk does not fit the device budget (~72 B per atom).
+        """
+        N = int(pos_lab.shape[0])
+        blk = int(max(1, min(N, block)))
+        try:
+            if hardware.device_governor().allowance() < 72 * N + 200 * blk:
+                return None
+        except Exception:
+            return None
+        names = ("iu_int", "iv_int", "iu_frac", "iv_frac", "s_frac")
+        try:
+            pos_g = cp.asarray(pos_lab)
+            out = {nm: cp.empty(N, dtype=cp.int32 if nm.endswith("_int") else cp.float32) for nm in names}
+            k_g = cp.empty(N, dtype=cp.int32)
+            for b0 in range(0, N, blk):
+                b1 = min(N, b0 + blk)
+                c = self._atom_table_columns(pos_g[b0:b1], cp, consts, dev["edges"], dev["edges64"], n_final)
+                for nm in names:
+                    out[nm][b0:b1] = c[nm]
+                k_g[b0:b1] = c["k_idx"]
+                del c
+            sort_g = cp.argsort(k_g, kind="stable")
+            counts = cp.asnumpy(cp.bincount(k_g, minlength=n_final))
+            del k_g
+            cols = {"all_pos": cp.asnumpy(pos_g[sort_g])}
+            del pos_g
+            for nm in names:
+                cols[nm] = cp.asnumpy(out.pop(nm)[sort_g])
+            sort_idx = cp.asnumpy(sort_g)
+            del sort_g
+        except cp.cuda.memory.OutOfMemoryError:
+            pos_g = out = k_g = sort_g = c = None
+            cp.get_default_memory_pool().free_all_blocks()
+            self._log("verbose", f"[beam] atom table: {N} atoms did not fit the device, host build")
+            return None
+        return cols, sort_idx, counts
 
     def _run_multislice_store(
         self, chi_maps, beam_info, transmission_k_A, dz_A, n_final,
@@ -7769,12 +7862,15 @@ void fluor_depth_sum(const int nd, const int nb,
                             "lines, energies and layers"),
         "envelope_blocks": (True, "pass 2: stored envelopes gathered at the atoms in blocks of slices (else one "
                                   "slice at a time)"),
+        "gpu_atom_table": (True, "atom tables (voxel indices, fractions, slice order) built on the GPU, bit-identical "
+                                 "(else on the host; also when a chunk does not fit the device)"),
     }
     _SPEEDUP_ATTR = {"fast_kinematic": "_use_fast_kernel", "fast_pass2": "_fast_pass2",
                      "lattice_prepass": "_fast_prepass", "chunk_factor": "_fast_chunk_factor",
                      "local_origins": "_use_chunk_origins", "distance_series": "_global_use_series",
                      "autotune": "_fast_autotune", "domain_memo": "_domain_memo_on",
-                     "chi_store": "_chi_store_on", "envelope_blocks": "_envelope_blocks"}
+                     "chi_store": "_chi_store_on", "envelope_blocks": "_envelope_blocks",
+                     "gpu_atom_table": "_gpu_atom_table"}
     _SPEEDUP_FITOPT = {"fit_adaptive_degree": "adaptive_degree", "fit_panel_hoist": "panel_chunk",
                        "fit_fused": "fused"}
 
@@ -9678,17 +9774,20 @@ void fluor_depth_sum(const int nd, const int nb,
         Veltkamp-Dekker exact split of FP32 product ``a * b`` into ``(p, e)``.
 
         ``a*b == p + e`` at FP32 precision (so adding ``e`` to ``p`` in FP32
-        recovers the un-rounded product).  Vectorized over arrays.
+        recovers the un-rounded product).  Vectorized over NumPy or CuPy
+        arrays (the array module of ``a``); each step is one IEEE operation,
+        so both give the same bits.
 
         Args:
             a, b: Array-like, FP32-castable.
 
         Returns:
-            tuple[np.ndarray, np.ndarray]: ``(p, e)`` both float32.
+            tuple: ``(p, e)`` both float32, in the array module of ``a``.
         """
+        xp = cp.get_array_module(a) if cp is not None else np
         SPLIT = np.float32(4097.0)  # 2**12 + 1; valid for FP32 (23-bit mantissa)
-        a32 = np.asarray(a, dtype=np.float32)
-        b32 = np.asarray(b, dtype=np.float32)
+        a32 = xp.asarray(a, dtype=np.float32)
+        b32 = xp.asarray(b, dtype=np.float32)
         p = (a32 * b32).astype(np.float32)
         ca = (SPLIT * a32).astype(np.float32)
         a_hi = (ca - (ca - a32)).astype(np.float32)
@@ -9704,16 +9803,18 @@ void fluor_depth_sum(const int nd, const int nb,
     def _two_sum_fp32(a, b):
         """
         Knuth's two-sum: split ``a + b`` into ``(s, e)`` such that ``a + b == s + e``
-        exactly in FP32.  Vectorized.
+        exactly in FP32.  Vectorized over NumPy or CuPy arrays (the array
+        module of ``a``).
 
         Args:
             a, b: Array-like, FP32-castable.
 
         Returns:
-            tuple[np.ndarray, np.ndarray]: ``(s, e)`` both float32.
+            tuple: ``(s, e)`` both float32, in the array module of ``a``.
         """
-        a32 = np.asarray(a, dtype=np.float32)
-        b32 = np.asarray(b, dtype=np.float32)
+        xp = cp.get_array_module(a) if cp is not None else np
+        a32 = xp.asarray(a, dtype=np.float32)
+        b32 = xp.asarray(b, dtype=np.float32)
         s = (a32 + b32).astype(np.float32)
         bb = (s - a32).astype(np.float32)
         e = ((a32 - (s - bb)).astype(np.float32)
