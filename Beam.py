@@ -3487,6 +3487,31 @@ class beam(logging):
             })
         return beams
 
+    @staticmethod
+    def _consistent_carriers(beam_info):
+        """
+        Copies of the beam descriptors with k_vec = k_0 + 2 pi G (1/A,
+        float64): k_0 the forward beam's stored carrier, G the stored vector
+        the chi_g maps are deposited with and pass 2 phases with.  A k_vec
+        rounded to float32 on its own differs from that by up to one float32
+        step of k, which the dephasing rate and the propagation step read as
+        an excitation error.  The forward beam is unchanged.
+
+        Args:
+            beam_info: list of beam dicts, forward beam (G = 0) first.
+
+        Returns:
+            list[dict]: new dicts; other keys as given.
+        """
+        G0 = np.asarray(beam_info[0]["G"], dtype=np.float64)
+        k0 = np.asarray(beam_info[0]["k_vec"], dtype=np.float64) - 2.0 * np.pi * G0
+        out = []
+        for bd in beam_info:
+            nb = dict(bd)
+            nb["k_vec"] = k0 + 2.0 * np.pi * np.asarray(bd["G"], dtype=np.float64)
+            out.append(nb)
+        return out
+
     def _build_structure_factor_maps_gpu(self, sample, stage, slice_edges_A,
                                          beam_info, kernel_radius=0,
                                          born_convention=False,
@@ -5412,7 +5437,7 @@ class beam(logging):
             maps = self._build_structure_factor_maps_gpu(
                 sample, stage, edges, [fwd, c], kernel_radius, born_convention=True, periodic=periodic)
             chi_g = -np.stack([np.asarray(m, dtype=np.complex128) for m in maps[(1, 0)]])
-            kv = np.asarray(c["k_vec"], dtype=np.float64)
+            kv = self._consistent_carriers([beam_info[0], c])[1]["k_vec"]
             k_ax = float(kv @ k_hat)
             kt2 = float(kv @ kv) - k_ax * k_ax
             # excitation-error phase rate along the column (Laue: forward
@@ -8327,6 +8352,7 @@ void fluor_depth_sum(const int nd, const int nb,
                 extend_beams)
             if diag is not None:
                 diag["extend_beams"] = ext_info
+        beam_info = self._consistent_carriers(beam_info)
         M = len(beam_info)
 
         # Per-beam geometry along the multislice axis (= beam axis k_hat):
