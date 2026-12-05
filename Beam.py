@@ -1752,7 +1752,8 @@ class beam(logging):
                                  out_wave: bool = False,
                                  ow_nf: int = 1,
                                  ow_kossel: bool = False,
-                                 lattice_pre: bool = False):
+                                 lattice_pre: bool = False,
+                                 pixel_phasor: bool = False):
         """
         Build and cache the FP32-only kinematic interaction CUDA kernel.
 
@@ -1770,6 +1771,13 @@ class beam(logging):
             lattice_pre (bool): The channel amplitudes carry exp(2 pi i g_m . r)
                 (_lattice_prepass); the kernel skips its own lattice phase and
                 uses g_m in the scattering vectors only.
+            pixel_phasor (bool): The base phasor exp(i k R0) is a launch
+                argument after chunk_org, one complex64 per pixel from
+                pixel_phasor() (R0 in double), as in the fast kernels, so
+                chunks of one pass may run on either kernel.  False forms it
+                from an fp32 R0 (the absolute pixel phase is then off by up
+                to k ulp(R0), random at metre distances) with the old
+                argument list.
 
         Returns:
             cupy.RawKernel: Compiled interaction kernel.
@@ -1814,6 +1822,7 @@ class beam(logging):
         ow_nf_c = int(min(3, max(1, ow_nf))) if ow else 1
         ow_k_c = int(bool(ow_kossel)) if ow else 0
         lat_pre = int(bool(lattice_pre))
+        pix_phz = int(bool(pixel_phasor))
         if ow:
             stage_c = 0
         chunk_size = int(getattr(self, "_kernel_chunk_size", 128))
@@ -1837,7 +1846,7 @@ class beam(logging):
             self._interaction_kernel_cache = {}
         key = ("v4_polvec", N, global_use_series, M_compile,
                chunk_size, unroll, maxreg, n_pro, pro_mode, stage_c,
-               pol_explicit, pol_deg, pol_ex, pol_ey, pol_ez, ow, ow_nf_c, ow_k_c, lat_pre)
+               pol_explicit, pol_deg, pol_ex, pol_ey, pol_ez, ow, ow_nf_c, ow_k_c, lat_pre, pix_phz)
         if key in self._interaction_kernel_cache:
             return self._interaction_kernel_cache[key]
 
@@ -1865,6 +1874,10 @@ class beam(logging):
 
         #ifndef LATTICE_PRE
         #define LATTICE_PRE 0
+        #endif
+
+        #ifndef PIX_PHASOR
+        #define PIX_PHASOR 0
         #endif
 
         // Binomial terms used by the per-chunk origin prologue (k>=2 only;
@@ -2168,6 +2181,9 @@ class beam(logging):
             const float* __restrict__ g_vecs_in,  // (M * 3) floats in 1/m
             const int    apply_origin,            // 0 = legacy single origin
             const float* __restrict__ chunk_org   // (nChunks * 3) floats, m
+#if PIX_PHASOR
+            , const float2* __restrict__ pix_phasor   // exp(i k R0) per pixel, R0 in double
+#endif
 #if OUT_WAVE
             // Outgoing distorted wave.  ow_face: 3 face-pair unit normals
             // (lab).  ow_pixf, per pixel and face pair, 7 floats: exit side
@@ -2249,8 +2265,14 @@ class beam(logging):
 
                 k_global = fabsf(kx_atom[0]);
 
-                // Base phasor exp(i*k*R0)
+                // Base phasor exp(i k R0).  The prologue and the per-atom
+                // remainders are relative to the exact |t|; an fp32 R0 here
+                // offsets the absolute pixel phase by about k ulp(R0).
+#if PIX_PHASOR
+                { const float2 e = pix_phasor[pidx]; cb = e.x; sb = e.y; }
+#else
                 sincos_k_times_reduced(k_global, R0, sb, cb);
+#endif
 
                 // Q_cut from local pixel size
                 {
@@ -2962,6 +2984,7 @@ class beam(logging):
                 f'-DOW_NF={ow_nf_c}',
                 f'-DOW_KOSSEL={ow_k_c}',
                 f'-DLATTICE_PRE={lat_pre}',
+                f'-DPIX_PHASOR={pix_phz}',
                 f'-DPOL_EXPLICIT={pol_explicit}',
                 f'-DPOL_DEG={pol_deg:.9e}f',
                 f'-DPOL_EX={pol_ex:.9e}f',
@@ -8288,7 +8311,9 @@ void fluor_depth_sum(const int nd, const int nb,
         Pass 2 runs on mosaic_fast_multi (dispatch_multi) unless
         set_speedups(fast_pass2=False), the outgoing wave or the analyser is
         on, distance_series is off, or the |p - r| series cannot meet the
-        phase tolerance; then on the general kernel (diagnostics['pass2']).
+        phase tolerance; then on the general kernel (diagnostics['pass2'],
+        kernel "mixed" when only some chunks are declined).  Both kernels take
+        the same per-pixel base phasor, so mixed chunks add coherently.
 
         Beam-grid pitch for M > 1: the chi_g maps are deposited with the
         analytic per-atom phase, so they are envelope quantities and the
@@ -8799,7 +8824,7 @@ void fluor_depth_sum(const int nd, const int nb,
         ow_kw = dict(out_wave=use_ow,
                      ow_nf=(ow_tab["nf"] if use_ow else 1),
                      ow_kossel=bool(use_ow and ow_tab["info"]["n_branch"] > 0),
-                     lattice_pre=lat_pre)
+                     lattice_pre=lat_pre, pixel_phasor=True)
         interaction_kernel = self.build_interaction_kernel(
             series_terms=self._series_terms,
             force_mode=("series" if self._global_use_series else "exact"),
@@ -8820,6 +8845,16 @@ void fluor_depth_sum(const int nd, const int nb,
                     cp.asarray(ow_tab["pixb"].ravel()),
                 )
             return ow_dev[dev]
+
+        # Base phasor of the general kernel, the fast kernel's pixel_phasor:
+        # chunks the fast kernel declines then add coherently.
+        phz_dev = {}
+
+        def _phasor(xg_, yg_, zg_):
+            dev = int(cp.cuda.runtime.getDevice())
+            if dev not in phz_dev:
+                phz_dev[dev] = pixel_phasor(xg_, yg_, zg_, k_in_x)
+            return phz_dev[dev]
 
         # Pack g vectors (1/Angstrom) -> 1/m for the kernel.  Tiny GPU array,
         # constant across all atoms, allocated once for the whole pass.
@@ -8928,7 +8963,8 @@ void fluor_depth_sum(const int nd, const int nb,
         _R0_min = float(cp.sqrt(xg * xg + yg * yg + zg * zg).min())
 
         # Pass 2 on mosaic_fast_multi where it applies (set_speedups fast_pass2);
-        # a chunk it declines runs on the general kernel.
+        # a chunk it declines runs on the general kernel (same base phasor,
+        # _phasor).
         fast_p2, fast_why = self._fast_pass2_applicable(use_ow, analyser_kind_int)
         G_beams = np.array([np.asarray(bd["G"], dtype=np.float64) for bd in beam_info]).reshape(M, 3)
         fast_info = {}
@@ -9084,6 +9120,7 @@ void fluor_depth_sum(const int nd, const int nb,
                         g_vecs_,
                         apply_origin_flag,
                         org_d[(c_start // _kernel_chunk) * 3:],
+                        _phasor(xg_, yg_, zg_),
                     ) + _ow_args()
                 )
                 cp.cuda.stream.get_current_stream().synchronize()
@@ -9098,10 +9135,14 @@ void fluor_depth_sum(const int nd, const int nb,
                 progress["atoms"] += N_chunk
 
         def _record_pass2():
+            n_fast, n_all = int(progress.get("fast", 0)), int(progress["chunks"])
+            if 0 < n_fast < n_all:
+                self._log("verbose", f"[beam] dynamical pass 2: {n_all - n_fast} of {n_all} chunks "
+                                     f"declined by the fast kernel, run on the general kernel")
             if diag is not None:
-                diag["pass2"] = dict(fast_info, kernel=("fast_multi" if progress.get("fast") else "general"),
-                                     chunks_fast=int(progress.get("fast", 0)), chunks=int(progress["chunks"]),
-                                     reason=fast_why)
+                diag["pass2"] = dict(fast_info, kernel=("general" if n_fast == 0 else
+                                                        "fast_multi" if n_fast == n_all else "mixed"),
+                                     chunks_fast=n_fast, chunks=n_all, reason=fast_why)
 
         def _release_stores():
             nonlocal env_store, env_store_R
@@ -9166,6 +9207,7 @@ void fluor_depth_sum(const int nd, const int nb,
             for pr in partial_results:
                 final_result += pr
             del dfield_gpu, xg, yg, zg, g_vecs_d
+            phz_dev.clear()
             cp.get_default_memory_pool().free_all_blocks()
             _release_stores()
             self._log("normal",
@@ -9188,6 +9230,7 @@ void fluor_depth_sum(const int nd, const int nb,
 
         del dfield_gpu, xg, yg, zg
         del g_vecs_d
+        phz_dev.clear()
         cp.get_default_memory_pool().free_all_blocks()
         _release_stores()
 
@@ -10772,7 +10815,8 @@ void fluor_depth_sum(const int nd, const int nb,
 
         interaction_kernel = self.build_interaction_kernel(
             series_terms=self._series_terms,
-            force_mode=("series" if self._global_use_series else "exact")
+            force_mode=("series" if self._global_use_series else "exact"),
+            pixel_phasor=True
         )
 
         db_f0   = self.parse_f0_db_all('f0_WaasKirf.dat')
@@ -10865,6 +10909,8 @@ void fluor_depth_sum(const int nd, const int nb,
             # single-amplitude path.
             g_vecs_d = cp.zeros(3, dtype=cp.float32)
             _org_dummy_d = cp.zeros(3, dtype=cp.float32)
+            # The fast kernel's base phasor: chunks it declines add coherently.
+            phz_d = pixel_phasor(xg, yg, zg, float(abs(self._kx_scalar)))
 
             # Zero tau/phi maps give plain E0 sampling on this device.
             E0_g  = cp.asarray(self._beam_E0_map.astype(np.complex64))
@@ -11048,6 +11094,7 @@ void fluor_depth_sum(const int nd, const int nb,
                                 g_vecs_d,
                                 np.int32(0),
                                 _org_dummy_d,
+                                phz_d,
                             ),
                             stream=streams[s_id]
                         )
@@ -11065,7 +11112,7 @@ void fluor_depth_sum(const int nd, const int nb,
 
             partial_results[result_index] = dfield_total.reshape((Nz, Ny)).get()
 
-            del xg, yg, zg, E0_g, tau_g, phi_g, e1g, e2g, khatg
+            del xg, yg, zg, phz_d, E0_g, tau_g, phi_g, e1g, e2g, khatg
             gc.collect()
 
         # A worker that raises never writes partial_results[gid].  Failures are
