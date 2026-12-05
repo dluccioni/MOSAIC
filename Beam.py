@@ -2627,8 +2627,6 @@ class beam(logging):
                         float inv_r = rsqrtf(d2);
                         float r_det = d2 * inv_r;
                         #else
-                        // Exact path: delta_r = r_det - R0, so r_det is the
-                        // phase and must stay correctly rounded.
                         float r_det = sqrtf(d2);
                         float inv_r = 1.0f / r_det;
                         #endif
@@ -2872,10 +2870,16 @@ class beam(logging):
                                 delta_r = r_det;
                             }
                         #else
-                            // Rebased origin: the chunk phasor already holds
-                            // k (r0x + R0p - R0), so the per-atom remainder is
-                            // r_det - R0p, not r_det - R0.
-                            delta_r = r_det - R0p;
+                            // Exact: |q - a| - |q| = (|a|^2 - 2 q.a) / (|q - a| + |q|),
+                            // q the pixel from the chunk origin (the chunk
+                            // phasor holds k (r0x + R0p - R0)).  The plain
+                            // difference r_det - R0p of two |q|-sized fp32
+                            // values is off by ~k |q| eps, random beyond ~1 mm.
+                            {
+                                const float qa = fmaf(qz, az, fmaf(qy, ay, qx * ax));
+                                const float aa = fmaf(az, az, fmaf(ay, ay, ax * ax));
+                                delta_r = fmaf(-2.0f, qa, aa) / (r_det + R0p);
+                            }
                         #endif
 
                         float s_rel, c_rel;
