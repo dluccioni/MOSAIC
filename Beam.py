@@ -1547,6 +1547,29 @@ class beam(logging):
             return False, "exact (non-series) distance mode"
         return True, ""
 
+    @staticmethod
+    def _lattice_prepass(pos_A, amps_g, G_A, batch=2_000_000):
+        """
+        Channel amplitudes times their lattice phase, A_m exp(2 pi i g_m . r).
+
+        g_m . r in float64 from the table positions (A) and the G that pass 1
+        deposited (1/A), reduced modulo one cycle before the exponential.
+
+        Returns:
+            cupy.ndarray: (N, M) complex64.
+        """
+        G = np.asarray(G_A, np.float64).reshape(-1, 3)
+        N = int(amps_g.shape[0])
+        out = cp.empty((N, G.shape[0]), dtype=cp.complex64)
+        Gt = cp.asarray(G.T)
+        for a0 in range(0, N, int(batch)):
+            a1 = min(N, a0 + int(batch))
+            t = cp.asarray(pos_A[a0:a1], dtype=cp.float64) @ Gt
+            t -= cp.rint(t)
+            out[a0:a1] = (amps_g[a0:a1].astype(cp.complex128) * cp.exp(2j * np.pi * t)).astype(cp.complex64)
+            del t
+        return out
+
     def _fast_pass2_chunk(self, tbl, amps_g, G_A, k_global, xg, yg, zg, dfield, Ny, Nz,
                           remove_forward, polarization, decay, R0_min, tables, dirs=None,
                           info=None, batch=2_000_000):
@@ -1554,11 +1577,9 @@ class beam(logging):
         Pass 2 of one chunk on mosaic_fast_multi.
 
         With lattice_prepass the channel amplitudes become A_m = E_m exp(2 pi
-        i g_m . r) here, in float64 from the table positions and the G that
-        pass 1 deposited (the general kernel forms the phase from G rounded
-        to float32 in 1/m).  Channel carriers k_m = k x_hat + 2 pi g_m as in
-        the general kernel.  Launches are sized to the device's time cap and
-        meet in a float64 field.
+        i g_m . r) here (_lattice_prepass).  Channel carriers k_m = k x_hat +
+        2 pi g_m as in the general kernel.  Launches are sized to the
+        device's time cap and meet in a float64 field.
 
         Returns:
             bool: True if done; False (nothing written) when the kernel
@@ -1571,13 +1592,7 @@ class beam(logging):
         prepass = bool(getattr(self, "_fast_prepass", True))
         A = amps_g
         if prepass and np.any(G != 0.0):
-            A = cp.empty((N, M), dtype=cp.complex64)
-            Gt = cp.asarray(G.T)
-            for a0 in range(0, N, int(batch)):
-                r = cp.asarray(tbl["all_pos"][a0:a0 + int(batch)], dtype=cp.float64)
-                A[a0:a0 + int(batch)] = (amps_g[a0:a0 + int(batch)].astype(cp.complex128)
-                                         * cp.exp(2j * np.pi * (r @ Gt))).astype(cp.complex64)
-                del r
+            A = self._lattice_prepass(tbl["all_pos"], amps_g, G, batch)
         g_m = G * 1e10
         km = np.array([float(k_global), 0.0, 0.0])[None, :] + 2.0 * np.pi * g_m
         chan = np.zeros((M, 8))
@@ -1736,7 +1751,8 @@ class beam(logging):
                                  m_beams: int = 1,
                                  out_wave: bool = False,
                                  ow_nf: int = 1,
-                                 ow_kossel: bool = False):
+                                 ow_kossel: bool = False,
+                                 lattice_pre: bool = False):
         """
         Build and cache the FP32-only kinematic interaction CUDA kernel.
 
@@ -1751,6 +1767,9 @@ class beam(logging):
                 launch arguments (see atomic_scattering_dynamical).
             ow_nf (int): Face pairs compiled into the out_wave kernel (1-3).
             ow_kossel (bool): Compile the Kossel branch.
+            lattice_pre (bool): The channel amplitudes carry exp(2 pi i g_m . r)
+                (_lattice_prepass); the kernel skips its own lattice phase and
+                uses g_m in the scattering vectors only.
 
         Returns:
             cupy.RawKernel: Compiled interaction kernel.
@@ -1794,6 +1813,7 @@ class beam(logging):
         ow = int(bool(out_wave))
         ow_nf_c = int(min(3, max(1, ow_nf))) if ow else 1
         ow_k_c = int(bool(ow_kossel)) if ow else 0
+        lat_pre = int(bool(lattice_pre))
         if ow:
             stage_c = 0
         chunk_size = int(getattr(self, "_kernel_chunk_size", 128))
@@ -1817,7 +1837,7 @@ class beam(logging):
             self._interaction_kernel_cache = {}
         key = ("v4_polvec", N, global_use_series, M_compile,
                chunk_size, unroll, maxreg, n_pro, pro_mode, stage_c,
-               pol_explicit, pol_deg, pol_ex, pol_ey, pol_ez, ow, ow_nf_c, ow_k_c)
+               pol_explicit, pol_deg, pol_ex, pol_ey, pol_ez, ow, ow_nf_c, ow_k_c, lat_pre)
         if key in self._interaction_kernel_cache:
             return self._interaction_kernel_cache[key]
 
@@ -1841,6 +1861,10 @@ class beam(logging):
 
         #ifndef GLOBAL_USE_SERIES
         #define GLOBAL_USE_SERIES 1
+        #endif
+
+        #ifndef LATTICE_PRE
+        #define LATTICE_PRE 0
         #endif
 
         // Binomial terms used by the per-chunk origin prologue (k>=2 only;
@@ -2196,8 +2220,10 @@ class beam(logging):
             // Grid-uniform: with M=1 and g=0 the lattice-phase factor is
             // exactly (sn=0, cs=1), so sincos_2pi_dot_g_r collapses to the
             // stored amplitude.  g_vecs_in is a runtime pointer, so nvcc
-            // cannot fold this itself.
+            // cannot fold this itself.  With LATTICE_PRE the amplitudes
+            // carry the factor already and it is skipped the same way.
             bool g_all_zero = true;
+#if !LATTICE_PRE
             #pragma unroll
             for (int m = 0; m < M_BEAMS_COMPILE; ++m) {
                 g_all_zero = g_all_zero
@@ -2205,6 +2231,7 @@ class beam(logging):
                     && (g_vecs_in[m*3+1] == 0.0f)
                     && (g_vecs_in[m*3+2] == 0.0f);
             }
+#endif
 
             if (valid_pixel) {
                 tx = x_coords[pidx];
@@ -2934,6 +2961,7 @@ class beam(logging):
                 f'-DOUT_WAVE={ow}',
                 f'-DOW_NF={ow_nf_c}',
                 f'-DOW_KOSSEL={ow_k_c}',
+                f'-DLATTICE_PRE={lat_pre}',
                 f'-DPOL_EXPLICIT={pol_explicit}',
                 f'-DPOL_DEG={pol_deg:.9e}f',
                 f'-DPOL_EX={pol_ex:.9e}f',
@@ -7874,7 +7902,7 @@ void fluor_depth_sum(const int nd, const int nb,
     SPEEDUPS = {
         "fast_kinematic": (True, "kinematic pass on the specialised kernel mosaic_fast (else the general kernel)"),
         "fast_pass2": (True, "dynamical pass 2 on mosaic_fast_multi, any number of beams (else the general kernel)"),
-        "lattice_prepass": (True, "exp(2 pi i g.r) once per atom in float64 before the launch (else in the kernel, float32)"),
+        "lattice_prepass": (True, "exp(2 pi i g.r) once per atom in float64, g.r modulo one cycle, before the launch of either pass-2 kernel (else in the kernel from float32 g and positions)"),
         "chunk_factor": (True, "form factor x polarization once per (128-atom chunk, pixel), within tolerance (else per atom-pixel)"),
         "fit_adaptive_degree": (True, "mosaic_fast: lowest polynomial degree of the f0 fit that meets tolerance"),
         "fit_panel_hoist": (True, "mosaic_fast: fit panel chosen once per (chunk, pixel)"),
@@ -8767,9 +8795,11 @@ void fluor_depth_sum(const int nd, const int nb,
                       f"{ow_tab['nf']} face pair(s), forward band "
                       f"{ow_tab['info']['forward_band_perA']:.4f} 1/A, "
                       f"{ow_tab['info']['n_branch']} Kossel pixels")
+        lat_pre = bool(getattr(self, "_fast_prepass", True))
         ow_kw = dict(out_wave=use_ow,
                      ow_nf=(ow_tab["nf"] if use_ow else 1),
-                     ow_kossel=bool(use_ow and ow_tab["info"]["n_branch"] > 0))
+                     ow_kossel=bool(use_ow and ow_tab["info"]["n_branch"] > 0),
+                     lattice_pre=lat_pre)
         interaction_kernel = self.build_interaction_kernel(
             series_terms=self._series_terms,
             force_mode=("series" if self._global_use_series else "exact"),
@@ -8802,8 +8832,9 @@ void fluor_depth_sum(const int nd, const int nb,
 
         # Forward beam wavevector (1/m) used by the kernel for the global
         # phase reference (sincos_k_times_reduced).  The lattice-vector
-        # phase factors for m > 0 are added INSIDE the kernel via the
-        # M-channel sum (Eq. 13).
+        # phase factors for m > 0 enter the M-channel sum (Eq. 13) with the
+        # amplitudes when lattice_prepass is on (_lattice_prepass), else
+        # inside the kernel.
         k_vec_A0 = beam_info[0]["k_vec"]
         k_in_x = np.float32(float(k_vec_A0[0]) * 1e10)
         k_in_y = np.float32(float(k_vec_A0[1]) * 1e10)
@@ -8962,6 +8993,8 @@ void fluor_depth_sum(const int nd, const int nb,
                     progress["atoms"] += N_chunk
                     progress["fast"] = progress.get("fast", 0) + 1
                 return
+            if lat_pre and np.any(G_beams != 0.0):
+                amps_g = self._lattice_prepass(tbl["all_pos"], amps_g, G_beams)
             # ---- per-chunk local origins ------------------------------
             # Positions are Morton-sorted so that each CHUNK_SIZE block is
             # spatially compact, then passed to the kernel as offsets from
