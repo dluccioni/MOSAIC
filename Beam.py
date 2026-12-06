@@ -13118,8 +13118,10 @@ extern "C" __global__ void mosaic_fast(
 #if REMOVE_FWD
         // Q < Q_cut  <=>  dotv > 1 - Q_cut^2/(2 k^2).  Q_cut is the diagonal
         // half-width of the pixel in Q, from both neighbours, exactly as the
-        // general kernel computes it.
-        {
+        // general kernel computes it.  Padding threads (pidx 0) skip it: their
+        // neighbours pidx - 1 and pidx - Ny lie before the pixel arrays.
+        dvcut[p] = 1.0f;
+        if (vp[p]) {
             const int iy_ = iy;
             const int nr = (ix + 1 < Ny) ? (pidx[p] + 1)
                                          : ((ix > 0) ? (pidx[p] - 1) : pidx[p]);
@@ -14432,8 +14434,9 @@ extern "C" __global__ void mosaic_fast_multi(
 #endif
         qcut[p] = 0.0f;
 #if REMOVE_FWD
-        {   // half-diagonal of the pixel in Q from both neighbours, as the
-            // general kernel's Q_cut
+        if (vp[p]) {   // half-diagonal of the pixel in Q from both neighbours, as
+            // the general kernel's Q_cut; padding threads (pidx 0) skip it, their
+            // neighbours pidx - 1 and pidx - Ny lie before the pixel arrays
             const int nr = (ix + 1 < Ny) ? (pidx[p] + 1) : ((ix > 0) ? (pidx[p] - 1) : pidx[p]);
             const int nu = (iy + 1 < Nz) ? (pidx[p] + Ny) : ((iy > 0) ? (pidx[p] - Ny) : pidx[p]);
             const float iR0 = (R0 > 0.0f) ? (1.0f / R0) : 0.0f;
