@@ -1178,16 +1178,21 @@ class beam(logging):
     def _select_series_mode_once(self, sample, detector, safety_t_thresh=0.5, verbose=True):
         """
         Pick the global mode (SERIES vs EXACT) and series order N from the
-        sample extent and the closest detector pixel.
+        sample extent and the closest detector pixel.  Both engines call it
+        per run; set_speedups(distance_series=False) forces EXACT.
 
         Args:
             sample: Has dimensions (Lx, Ly, Lz) in Angstrom, centered at 0.
             detector: Has pixel_coordinates of shape (3, Ny*Nz) in Angstrom.
             safety_t_thresh (float): Use EXACT unless worst-case |t| is below it.
-            verbose (bool): Print the chosen mode and N.
+            verbose (bool): Log the chosen mode and N.
 
-        Sets self._global_use_series and self._series_terms. Uses
-        self._phase_tol_rad (1e-3 rad if unset).
+        Sets self._global_use_series and self._series_terms (the switch
+        itself is self._distance_series). Uses self._phase_tol_rad (1e-3
+        rad if unset).
+
+        Returns:
+            dict: mode ("series" / "exact"), N, t_max, R0_min_m, a_max_m.
         """
         # Sample half-diagonal radius (meters)
         dims_A = np.asarray(sample.dimensions, dtype=float)
@@ -1214,12 +1219,19 @@ class beam(logging):
         # Reject marginal series
         if not (R0_min_m > 0.0) or not (t_max < safety_t_thresh):
             use_series = False
+        if not bool(getattr(self, "_distance_series", True)):
+            use_series = False
 
         self._global_use_series = use_series
         self._series_terms = (N_auto if (use_series and N_auto >= 1) else 1)
 
+        info = dict(mode=("series" if use_series else "exact"), N=int(self._series_terms),
+                    t_max=t_max, R0_min_m=R0_min_m, a_max_m=a_max_m)
         if verbose:
-            mode_str = "SERIES" if use_series else "EXACT"
+            self._log("verbose", f"[beam] |p - r|: {info['mode']}"
+                                 + (f", {info['N']} terms" if use_series else "")
+                                 + f" (t_max {t_max:.2e}, R0_min {R0_min_m:.3e} m)")
+        return info
 
     @staticmethod
     def _morton_order_gpu(pos_g):
@@ -7935,7 +7947,8 @@ void fluor_depth_sum(const int nd, const int nb,
         "fit_panel_hoist": (True, "mosaic_fast: fit panel chosen once per (chunk, pixel)"),
         "fit_fused": (True, "mosaic_fast: f0 + f' + i f'' and sqrt(P) as one fitted polynomial pair"),
         "local_origins": (None, "per-chunk origins for the |p - r| series: None automatic (R0 >= 1 mm), True, False"),
-        "distance_series": (True, "series for |p - r| about the origin (False: exact distance, general kernel only)"),
+        "distance_series": (True, "series for |p - r| where it meets the phase tolerance at the closest pixel, else "
+                                  "exact, chosen per run in both engines (False: exact always, general kernel only)"),
         "autotune": (True, "fast kernels: measured register blocking and block shape (else the first spill-free one)"),
         "domain_memo": (True, "adaptive beams: reuse the domain table of the same sample, stage and settings"),
         "chi_store": (True, "averaged-crystal chi (Kossel, fluorescence): lattice sums kept in pass1_cache across "
@@ -7947,7 +7960,7 @@ void fluor_depth_sum(const int nd, const int nb,
     }
     _SPEEDUP_ATTR = {"fast_kinematic": "_use_fast_kernel", "fast_pass2": "_fast_pass2",
                      "lattice_prepass": "_fast_prepass", "chunk_factor": "_fast_chunk_factor",
-                     "local_origins": "_use_chunk_origins", "distance_series": "_global_use_series",
+                     "local_origins": "_use_chunk_origins", "distance_series": "_distance_series",
                      "autotune": "_fast_autotune", "domain_memo": "_domain_memo_on",
                      "chi_store": "_chi_store_on", "envelope_blocks": "_envelope_blocks",
                      "gpu_atom_table": "_gpu_atom_table"}
@@ -8314,10 +8327,13 @@ void fluor_depth_sum(const int nd, const int nb,
 
         Pass 2 runs on mosaic_fast_multi (dispatch_multi) unless
         set_speedups(fast_pass2=False), the outgoing wave or the analyser is
-        on, distance_series is off, or the |p - r| series cannot meet the
-        phase tolerance; then on the general kernel (diagnostics['pass2'],
-        kernel "mixed" when only some chunks are declined).  Both kernels take
-        the same per-pixel base phasor, so mixed chunks add coherently.
+        on, the distances are exact (distance_series off, or a detector too
+        close for the |p - r| series at the phase tolerance, chosen as in the
+        kinematic engine by _select_series_mode_once), or the series cannot
+        meet the tolerance for a chunk; then on the general kernel
+        (diagnostics['pass2']: kernel, "mixed" when only some chunks are
+        declined; distance, series_terms).  Both kernels take the same
+        per-pixel base phasor, so mixed chunks add coherently.
 
         Beam-grid pitch for M > 1: the chi_g maps are deposited with the
         analytic per-atom phase, so they are envelope quantities and the
@@ -8795,10 +8811,9 @@ void fluor_depth_sum(const int nd, const int nb,
         # Build kernel with this specific M (cached by build_interaction_kernel)
         if not hasattr(self, "_phase_tol_rad"):
             self._phase_tol_rad = 1e-3
-        if not hasattr(self, "_series_terms"):
-            self._series_terms = 2
-        if not hasattr(self, "_global_use_series"):
-            self._global_use_series = True
+        # |p - r| as a series where it meets the phase tolerance at the
+        # closest pixel, else exact, as in the kinematic engine.
+        dist_mode = self._select_series_mode_once(sample, detector, safety_t_thresh=0.5, verbose=True)
 
         use_ow = outgoing is not None and outgoing is not False
 
@@ -9146,7 +9161,8 @@ void fluor_depth_sum(const int nd, const int nb,
             if diag is not None:
                 diag["pass2"] = dict(fast_info, kernel=("general" if n_fast == 0 else
                                                         "fast_multi" if n_fast == n_all else "mixed"),
-                                     chunks_fast=n_fast, chunks=n_all, reason=fast_why)
+                                     chunks_fast=n_fast, chunks=n_all, reason=fast_why,
+                                     distance=dist_mode["mode"], series_terms=dist_mode["N"])
 
         def _release_stores():
             nonlocal env_store, env_store_R
