@@ -3185,7 +3185,7 @@ class beam(logging):
                        convention (1/Angstrom, no 2pi).  Used for structure factor
                        phase: exp(-2*pi*i * G . r).
                 - "k_vec": ndarray (3,), beam wavevector k0 + 2*pi*G in physics
-                       convention (2*pi/lambda, 1/Angstrom).
+                       convention (2*pi/lambda, 1/Angstrom, float64).
                 - "excitation_error": float |s_g| in 1/Angstrom
                 - "F_hkl": complex structure factor of the conventional cell
                        (None without a basis)
@@ -3276,7 +3276,7 @@ class beam(logging):
                     candidates.append({
                         "hkl": (h, k, l),
                         "G": G_cryst.astype(np.float32),
-                        "k_vec": k_g.astype(np.float32),
+                        "k_vec": k_g.astype(np.float64),
                         "excitation_error": float(abs(s_g)),
                         "F_hkl": F_g,
                         "excitation_strength": w_g,
@@ -3290,7 +3290,7 @@ class beam(logging):
         beams = [{
             "hkl": (0, 0, 0),
             "G": np.zeros(3, dtype=np.float32),
-            "k_vec": k0.astype(np.float32),
+            "k_vec": k0.astype(np.float64),
             "excitation_error": 0.0,
             "cos_theta": 1.0,
         }]
@@ -3354,7 +3354,7 @@ class beam(logging):
         forward_beam = {
             "hkl": (0, 0, 0),
             "G": np.zeros(3, dtype=np.float32),
-            "k_vec": k0.astype(np.float32),
+            "k_vec": k0.astype(np.float64),
             "excitation_error": 0.0,
             "cos_theta": 1.0,
         }
@@ -3496,7 +3496,7 @@ class beam(logging):
             beams.append({
                 "hkl": hkl,
                 "G": g_cryst.astype(np.float32),
-                "k_vec": k_g.astype(np.float32),
+                "k_vec": k_g.astype(np.float64),
                 "excitation_error": s_abs,
             })
         for bd in beams:
@@ -3534,7 +3534,7 @@ class beam(logging):
         beams = [{
             "hkl": (0, 0, 0),
             "G": np.zeros(3, dtype=np.float32),
-            "k_vec": k0_arr.astype(np.float32),
+            "k_vec": k0_arr.astype(np.float64),
             "excitation_error": 0.0,
             "cos_theta": 1.0,
         }]
@@ -3548,7 +3548,7 @@ class beam(logging):
             beams.append({
                 "hkl": (i + 1, 0, 0),
                 "G": g.astype(np.float32),
-                "k_vec": k_g.astype(np.float32),
+                "k_vec": k_g.astype(np.float64),
                 "excitation_error": float(abs(s_g)),
                 "cos_theta": ct,
             })
@@ -3558,11 +3558,12 @@ class beam(logging):
     def _consistent_carriers(beam_info):
         """
         Copies of the beam descriptors with k_vec = k_0 + 2 pi G (1/A,
-        float64): k_0 the forward beam's stored carrier, G the stored vector
+        float64): k_0 the forward beam's carrier, G the stored (float32) vector
         the chi_g maps are deposited with and pass 2 phases with.  A k_vec
-        rounded to float32 on its own differs from that by up to one float32
-        step of k, which the dephasing rate and the propagation step read as
-        an excitation error.  The forward beam is unchanged.
+        formed from G before its rounding differs from that by up to 2 pi
+        times one float32 step of G, which the dephasing rate and the
+        propagation step read as an excitation error.  The forward beam is
+        unchanged.
 
         Args:
             beam_info: list of beam dicts, forward beam (G = 0) first.
@@ -4096,11 +4097,12 @@ class beam(logging):
         block = (16, 16)
         grid = ((N1 + block[0] - 1) // block[0],
                 (N0 + block[1] - 1) // block[1])
+        kz0, ph0, ph_ev = self._propagator_phases(k, z_m, k_g_axis, k_g_perp_y, k_g_perp_z)
         kernel(grid, block,
                (ky, kz, cp.float32(k), cp.float32(z_m),
                 np.int32(N1), np.int32(N0), Fp,
-                cp.float32(k_g_axis), cp.float32(k_g_perp_y),
-                cp.float32(k_g_perp_z)))
+                cp.float32(k_g_perp_y), cp.float32(k_g_perp_z),
+                kz0, ph0, ph_ev))
         return cp.fft.ifft2(Fp).astype(cp.complex64)
 
     def _spectral_taper_gpu(self, field, frac):
@@ -8413,7 +8415,7 @@ void fluor_depth_sum(const int nd, const int nb,
             beam_info = [{
                 "hkl": (0, 0, 0),
                 "G": np.zeros(3, dtype=np.float32),
-                "k_vec": k0_vec.astype(np.float32),
+                "k_vec": k0_vec.astype(np.float64),
                 "excitation_error": 0.0,
                 "cos_theta": 1.0,
             }]
@@ -8764,7 +8766,7 @@ void fluor_depth_sum(const int nd, const int nb,
                 beam_info_recip.append({
                     "hkl": beam_info[m_idx].get("hkl", (0, 0, 0)),
                     "G": G_m.astype(np.float32),
-                    "k_vec": k_recip_m.astype(np.float32),
+                    "k_vec": k_recip_m.astype(np.float64),
                     "excitation_error": 0.0,
                     "cos_theta": cos_theta_recip,
                 })
@@ -9377,6 +9379,24 @@ void fluor_depth_sum(const int nd, const int nb,
         return float(min(zy, zz)) if (zy > 0 and zz > 0) else float('inf')
 
     @staticmethod
+    def _propagator_phases(k, z, k_g_axis, k_g_perp_y, k_g_perp_z):
+        """
+        Parts of the carrier-subtracted propagator uniform over the spectrum,
+        in double (rad/m, m): kz0 = sqrt(k^2 - |k_g_perp|^2) (0 for an
+        evanescent carrier), the q = 0 phase z*(kz0 - k_g_axis) and the
+        evanescent phase -z*k_g_axis, both reduced to [-pi, pi].
+
+        Returns:
+            tuple: (kz0, phase0, phase_ev) as numpy float32 kernel arguments.
+        """
+        k, z, a = float(k), float(z), float(k_g_axis)
+        py, pz = float(k_g_perp_y), float(k_g_perp_z)
+        kz0 = math.sqrt(max(k * k - (py * py + pz * pz), 0.0))
+        two_pi = 2.0 * math.pi
+        return (np.float32(kz0), np.float32(math.remainder(z * (kz0 - a), two_pi)),
+                np.float32(math.remainder(-z * a, two_pi)))
+
+    @staticmethod
     def build_propagation_multiplier_kernel():
         """
         Build a CUDA kernel that multiplies a spectrum in place by the exact
@@ -9389,6 +9409,12 @@ void fluor_depth_sum(const int nd, const int nb,
         Bragg beam: k_g_axis=k_g.axis, k_g_perp=(k_g.e_y, k_g.e_z).  The chi_h
         map's exp(-i*2*pi*G_h.r) carrier stays consistent across slices and E_g
         builds up coherently.
+
+        The parts uniform over the spectrum, the carrier's q = 0 phase
+        z*(kz0 - k_g_axis) with kz0 = sqrt(k^2 - |k_g_perp|^2) and the
+        evanescent phase -z*k_g_axis, come from the caller in double, reduced
+        mod 2 pi (_propagator_phases); the kernel forms only the q part in
+        fp32.
 
         Returns:
             cupy.RawKernel: Kernel named "prop_mul_kernel".
@@ -9410,9 +9436,11 @@ void fluor_depth_sum(const int nd, const int nb,
             const int    Ny,
             const int    Nz,
             float2* __restrict__ F,         // spectrum (Nz*Ny), row-major
-            const float  k_g_axis,          // beam k along propagation axis [rad/m]
             const float  k_g_perp_y,        // beam k along y of beam grid [rad/m]
-            const float  k_g_perp_z)        // beam k along z of beam grid [rad/m]
+            const float  k_g_perp_z,        // beam k along z of beam grid [rad/m]
+            const float  kz0,               // sqrt(k^2 - |k_g_perp|^2), 0 if evanescent [rad/m]
+            const float  phase0,            // z*(kz0 - k_g_axis) mod 2 pi [rad]
+            const float  phase_ev)          // -z*k_g_axis mod 2 pi [rad]
         {
             int ix = blockIdx.x * blockDim.x + threadIdx.x;
             int iy = blockIdx.y * blockDim.y + threadIdx.y;
@@ -9427,28 +9455,38 @@ void fluor_depth_sum(const int nd, const int nb,
             // is the envelope's deviation from carrier k_g, so the total
             // transverse k is (ky + k_g_perp_y, kz + k_g_perp_z) and the axial
             // component is sqrt(k^2 - kt^2); subtracting k_g_axis leaves the
-            // envelope phase.  Forward beam: reduces to (sqrt(k^2 - kt^2) - k) z.
-            // Bragg beam: phase ~ (k - k_g_axis) z = -2*pi*G_h_axis*z, which
-            // cancels chi_h's per-slice DC phase advance so E_g builds coherently.
+            // envelope phase.  Bragg beam: the q = 0 phase ~ (k - k_g_axis) z =
+            // -2*pi*G_h_axis*z cancels chi_h's per-slice DC phase advance so E_g
+            // builds coherently.
             const float kyt = kyv + k_g_perp_y;
             const float kzt = kzv + k_g_perp_z;
-            const float kt2 = kyt * kyt + kzt * kzt;
-            const float kx2 = k * k - kt2;
+            const float kx2 = k * k - (kyt * kyt + kzt * kzt);
 
-            // sqrt(k^2 - kt^2) - k is formed as -kt^2 / (sqrt(k^2 - kt^2) + k).
-            // The direct difference cancels to nothing in fp32 (ulp(k) is
-            // ~4e3 rad/m at 1 A, so k*k - kt2 == k*k for any pitch coarser
-            // than ~200 nm); this form keeps full relative precision.  The
-            // Bragg-beam offset k - k_g_axis is exactly zero for the forward
-            // beam.  The evanescent phase -z k_g_axis is ~1e10 rad, so it is
-            // reduced in double before the fp32 trig.
+            // phase0 is the q = 0 phase, formed in double by the caller: fp32
+            // cannot carry it (ulp(k) is ~4e-7 rad/A at 1.5 A, and a Bragg
+            // carrier's two ~1e10 rad/m terms cancel to ~1e4).  The q part
+            // z*(sqrt(k^2 - kt^2) - kz0) is formed as
+            // -z*(kt^2 - |k_g_perp|^2) / (sqrt(k^2 - kt^2) + kz0) with
+            // kt^2 - |k_g_perp|^2 = ky*(2 k_g_perp_y + ky) + kz*(2 k_g_perp_z + kz),
+            // which keeps full relative precision; forward beam:
+            // -z*kt^2 / (sqrt(k^2 - kt^2) + k).  An evanescent carrier (kz0 = 0)
+            // takes z*sqrt(k^2 - kt^2) directly.
             float phase, amp;
             if (kx2 >= 0.0f) {
-                phase = -z * kt2 / (sqrtf(kx2) + k) + z * (k - k_g_axis);
+                const float sq = sqrtf(kx2);
+                float dph;
+                if (kz0 > 0.0f) {
+                    const float num = kyv * (2.0f * k_g_perp_y + kyv)
+                                    + kzv * (2.0f * k_g_perp_z + kzv);
+                    dph = -z * num / (sq + kz0);
+                } else {
+                    dph = z * sq;
+                }
+                phase = phase0 + dph;
                 amp   = 1.0f;
             } else {
                 amp   = expf(-fabsf(z) * sqrtf(-kx2));
-                phase = (float)fmod(-(double)z * (double)k_g_axis, 6.283185307179586);
+                phase = phase_ev;
             }
 
             const float cph = cosf(phase);
@@ -12716,12 +12754,12 @@ void fluor_depth_sum(const int nd, const int nb,
         block = (16, 16)
         grid  = ((Ny2 + block[0] - 1)//block[0],
                 (Nz2 + block[1] - 1)//block[1])
+        kz0, ph0, ph_ev = self._propagator_phases(k, z, k_g_axis_v, k_g_perp_y, k_g_perp_z)
         kernel(grid, block,
             (ky, kz, cp.float32(k), cp.float32(z),
                 np.int32(Ny2), np.int32(Nz2), Fp,
-                cp.float32(k_g_axis_v),
-                cp.float32(k_g_perp_y),
-                cp.float32(k_g_perp_z)))
+                cp.float32(k_g_perp_y), cp.float32(k_g_perp_z),
+                kz0, ph0, ph_ev))
 
         # Inverse FFT and centre crop
         out = cp.fft.ifft2(Fp)
