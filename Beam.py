@@ -4597,7 +4597,9 @@ class beam(logging):
         (1 + cos^2 2theta) / 2 with polarization.
 
         Args:
-            spec: float (uniform mu, 1/A), "auto", or dict with g_ref (1/A,
+            spec: float (uniform mu, 1/A), "auto", or dict with elastic (default
+                True; False: no diffuse part), incoherent (default False; adds the
+                Compton losses n sum_s c_s sigma_s of _compton_sigma), g_ref (1/A,
                 lab, no 2 pi; default beam 1), sigma2 (A^2, overrides the
                 estimate), n_min (fraction of the fullest cell below which
                 mu = 0, default 0.2).
@@ -4612,9 +4614,13 @@ class beam(logging):
             return ([np.full((NyB, NzB), mu, dtype=np.float32) for _ in range(nS)],
                     {"mode": "uniform", "mu_mean_perA": mu})
         spec = dict(spec) if isinstance(spec, dict) else {}
+        elastic = bool(spec.get("elastic", True))
+        incoherent = bool(spec.get("incoherent", False))
         s2_fix = spec.get("sigma2", None)
         g_ref = spec.get("g_ref", None)
-        if g_ref is None and s2_fix is None:
+        if not elastic:
+            g_ref, s2_fix = None, None
+        elif g_ref is None and s2_fix is None:
             if len(beam_info) < 2:
                 raise ValueError("diffuse_absorption='auto' with M = 1 needs g_ref or sigma2")
             g_ref = beam_info[1]["G"]
@@ -4674,7 +4680,13 @@ class beam(logging):
         vol = float(self._beam_du) * float(self._beam_dv) * dz[:, None, None]
         n_dens = N / vol
         r_e_A = 2.81794092e-5
-        mu = n_dens * r_e_A ** 2 * np.maximum(J, 0.0)
+        mu = n_dens * r_e_A ** 2 * np.maximum(J, 0.0) if elastic else np.zeros_like(n_dens)
+        mu_inc = None
+        if incoherent:
+            # Compton losses n sum_s c_s sigma_s (free atoms, unpolarized; _compton_sigma), A^2
+            sig = np.array([self._compton_sigma(s, float(self._energy)) * 1e20 for s in labels])
+            mu_inc = n_dens * np.einsum("s...,s->...", conc, sig)
+            mu = mu + mu_inc
         n_min = float(spec.get("n_min", 0.2))
         mu = np.where(N >= n_min * N.max(), mu, 0.0)
         occ = N >= n_min * N.max()
@@ -4685,6 +4697,9 @@ class beam(logging):
                 "J_mean": float(np.mean(J[occ])) if occ.any() else 0.0,
                 "n_mean_perA3": float(np.mean(n_dens[occ])) if occ.any() else 0.0,
                 "mu_maps": mu.astype(np.float32)}
+        info["elastic"], info["incoherent"] = elastic, incoherent
+        if mu_inc is not None:
+            info["mu_incoherent_mean_perA"] = float(np.mean(mu_inc[occ])) if occ.any() else 0.0
         return [mu[i].astype(np.float32) for i in range(nS)], info
 
     def _outgoing_wave_tables(self, sample, stage, detector, beam_info, periodic,
@@ -7745,7 +7760,2226 @@ void fluor_depth_sum(const int nd, const int nb,
             out.extend(np.linspace(a, b, max(1, int(np.ceil((b - a) / (step * E)))) + 1))
         return np.unique(np.asarray(out))
 
+    # -------------------------------------------------------------------------
+    # Incoherent (Compton) scattering of atoms in condensed matter.  Per species
+    # the total incoherent function is Hubbell's S(x, Z) (Waller-Hartree,
+    # Hartree-Fock orbitals; xraylib), split into shells by a radial Kohn-Sham
+    # (LDA) atom; in metals the conduction electrons are the electron gas at the
+    # local valence density (Gori-Giorgi, Sacchetti & Bachelet, PRB 61, 7353
+    # (2000)).  Off-diagonal functions of the standing-wave cross terms,
+    # impulse-approximation spectra, Klein-Nishina factors for any polarization.
+    # Hartree atomic units inside (bohr, Ha); q in 1/A and energies in eV at the
+    # interfaces.
+    # -------------------------------------------------------------------------
+    _CPT_BOHR_A = 0.529177210903
+    _CPT_HARTREE_EV = 27.211386245988
+    _CPT_ALPHA = 7.2973525693e-3
+    _CPT_MC2_EV = 510998.95
+    _CPT_RE_M = 2.8179403262e-15
+    # xraylib shell index -> (n, l); j-subshells of one (n, l) are summed
+    _CPT_XRL_NL = {0: (1, 0), 1: (2, 0), 2: (2, 1), 3: (2, 1), 4: (3, 0), 5: (3, 1), 6: (3, 1), 7: (3, 2),
+                   8: (3, 2), 9: (4, 0), 10: (4, 1), 11: (4, 1), 12: (4, 2), 13: (4, 2), 14: (4, 3), 15: (4, 3),
+                   16: (5, 0), 17: (5, 1), 18: (5, 1), 19: (5, 2), 20: (5, 2), 21: (5, 3), 22: (5, 3),
+                   23: (6, 0), 24: (6, 1), 25: (6, 1), 26: (6, 2), 27: (6, 2), 28: (7, 0), 29: (7, 1), 30: (7, 1)}
+    # metallic as elemental solids or in metallic alloys: conduction electrons as an electron gas
+    _CPT_METALS = frozenset((
+        "Li", "Be", "Na", "Mg", "Al", "K", "Ca", "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn", "Ga",
+        "Rb", "Sr", "Y", "Zr", "Nb", "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd", "In", "Sn", "Cs", "Ba", "La", "Ce",
+        "Pr", "Nd", "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb", "Lu", "Hf", "Ta", "W", "Re", "Os", "Ir",
+        "Pt", "Au", "Hg", "Tl", "Pb", "Bi", "Th", "U", "Pu"))
+    # electron-gas S(k) of Gori-Giorgi, Sacchetti & Bachelet (2000): fitted constants; high-density A, B
+    # (Ha), B split into the direct (ring) and second-order exchange parts
+    _CPT_GSB_ALPHA = (9.0 * math.pi / 4.0) ** (1.0 / 3.0)
+    _CPT_GSB_A = (1.0 - math.log(2.0)) / math.pi ** 2
+    _CPT_GSB_B = -0.0469205
+    _CPT_GSB_BX2 = math.log(2.0) / 6.0 - 3.0 * 1.2020569031595942 / (4.0 * math.pi ** 2)
+    _CPT_GSB_UD = {"a": 0.838, "k3": 0.141, "b1": 3.27, "lam": (-78.0, 216.0, -140.0), "gam": (28.0, -124.0, 55.0)}
+    _CPT_GSB_UU = {"a": 1.32, "p3": 0.015, "b1": 3.47, "lam": (98.0, -295.0, 170.0), "gam": (-36.0, 74.0, -13.0)}
+
+    @staticmethod
+    def _compton_pw92(rs):
+        """Correlation energy per electron (Ha) of the unpolarized gas and d/d rs (Perdew & Wang 1992)."""
+        rs = np.asarray(rs, dtype=np.float64)
+        A, a1, b1, b2, b3, b4 = 0.031091, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294
+        s = np.sqrt(rs)
+        den = 2.0 * A * (b1 * s + b2 * rs + b3 * rs * s + b4 * rs * rs)
+        L = np.log1p(1.0 / den)
+        dden = 2.0 * A * (0.5 * b1 / s + b2 + 1.5 * b3 * s + 2.0 * b4 * rs)
+        return (-2.0 * A * (1.0 + a1 * rs) * L,
+                -2.0 * A * a1 * L + 2.0 * A * (1.0 + a1 * rs) * dden / (den * den + den))
+
+    @staticmethod
+    def _compton_vwn5(rs):
+        """Correlation energy per electron (Ha) of the unpolarized gas and d/d rs (Vosko, Wilk & Nusair 5)."""
+        rs = np.asarray(rs, dtype=np.float64)
+        A, x0, b, c = 0.0310907, -0.10498, 3.72744, 12.9352
+        Q = math.sqrt(4.0 * c - b * b)
+        x = np.sqrt(rs)
+        X = x * x + b * x + c
+        X0 = x0 * x0 + b * x0 + c
+        at = np.arctan(Q / (2.0 * x + b))
+        ec = A * (np.log(x * x / X) + 2.0 * b / Q * at
+                  - b * x0 / X0 * (np.log((x - x0) ** 2 / X) + 2.0 * (b + 2.0 * x0) / Q * at))
+        dat = -2.0 * Q / (Q * Q + (2.0 * x + b) ** 2)
+        dX = (2.0 * x + b) / X
+        dex = A * (2.0 / x - dX + 2.0 * b / Q * dat
+                   - b * x0 / X0 * (2.0 / (x - x0) - dX + 2.0 * (b + 2.0 * x0) / Q * dat))
+        return ec, dex / (2.0 * x)
+
+    @staticmethod
+    def _compton_lda_xc(n, xc="pw92", rel=False, c=None):
+        """(eps_xc, v_xc) in Ha of the unpolarized LDA at density n (bohr^-3); 0 where n <= 1e-30; rel: exchange
+        times the MacDonald-Vosko factors (_compton_mv) at the speed of light c (a.u.; default _CPT_C)."""
+        n = np.asarray(n, dtype=np.float64)
+        ok = n > 1e-30
+        eps = np.zeros_like(n)
+        v = np.zeros_like(n)
+        nn = n[ok]
+        rs = (3.0 / (4.0 * np.pi * nn)) ** (1.0 / 3.0)
+        ex = -0.75 * (3.0 * nn / np.pi) ** (1.0 / 3.0)
+        vx = (4.0 / 3.0) * ex
+        if rel:
+            phi, psi = beam._compton_mv(nn, c)
+            ex, vx = ex * phi, vx * psi
+        ec, dec = (beam._compton_vwn5 if xc == "vwn5" else beam._compton_pw92)(rs)
+        eps[ok] = ex + ec
+        v[ok] = vx + ec - rs / 3.0 * dec
+        return eps, v
+
+    @staticmethod
+    def _compton_numerov():
+        """Numerov recursion y'' = g y on a uniform grid (numba-compiled once per process when available)."""
+        f = beam._DB_CACHE.get("cpt_numerov")
+        if f is not None:
+            return f
+
+        def numerov(g, h, y0, y1, i0, i1, step):
+            y = np.zeros(g.size)
+            y[i0] = y0
+            y[i0 + step] = y1
+            c = h * h / 12.0
+            i = i0 + step
+            while (i - i1) * step < 0:
+                ip, im = i + step, i - step
+                y[ip] = (2.0 * y[i] * (1.0 + 5.0 * c * g[i]) - y[im] * (1.0 - c * g[im])) / (1.0 - c * g[ip])
+                i = ip
+            return y
+        try:
+            import numba
+            f = numba.njit(cache=False)(numerov)
+        except Exception:
+            f = numerov
+        beam._DB_CACHE["cpt_numerov"] = f
+        return f
+
+    @staticmethod
+    def _compton_shoot(V, r, h, l, eps):
+        """
+        Radial equation on x = ln r, y = u / sqrt(r):  y'' = g y,  g = 2 r^2 (V - eps) + (l + 1/2)^2.
+        Outward and inward Numerov solutions matched at the outer turning point: (y with
+        int r^2 y^2 dx = 1, nodes, Cooley energy correction); y None without an allowed region.
+        """
+        g = 2.0 * r * r * (V - eps) + (l + 0.5) ** 2
+        neg = np.nonzero(g < 0.0)[0]
+        N = r.size
+        if neg.size == 0:
+            return None, -1, None
+        c = int(min(max(neg[-1], 4), N - 6))
+        cum = np.cumsum(np.sqrt(np.maximum(g[c:], 0.0))) * h     # practical infinity: e^-75
+        ii = np.nonzero(cum > 75.0)[0]
+        i_inf = max(min(N - 1, c + (int(ii[0]) if ii.size else N - 1 - c)), c + 4)
+        num = beam._compton_numerov()
+        yo = num(g, h, r[0] ** (l + 0.5), r[1] ** (l + 0.5), 0, c + 1, 1)
+        yi = num(g, h, 0.0, 1e-30, i_inf, c - 1, -1)
+        if yi[c] == 0.0 or not np.isfinite(yi[c]) or not np.isfinite(yo[c]):
+            return None, -1, None
+        yi = yi * (yo[c] / yi[c])
+        y = np.zeros(N)
+        y[:c + 1] = yo[:c + 1]
+        y[c + 1:i_inf + 1] = yi[c + 1:i_inf + 1]
+        sg = np.sign(y[:i_inf])
+        sg = sg[sg != 0]
+        nodes = int(np.count_nonzero(sg[1:] != sg[:-1]))
+        norm = float(np.sum(r * r * y * y) * h)
+        if not np.isfinite(norm) or norm <= 0:
+            return None, nodes, None
+        de = y[c] * ((yo[c + 1] - yo[c - 1]) - (yi[c + 1] - yi[c - 1])) / (2.0 * h) / (2.0 * norm)
+        return y / math.sqrt(norm), nodes, de
+
+    @staticmethod
+    def _compton_solve_radial(V, r, h, n, l, eps_guess=None, tol=1e-11, max_iter=200):
+        """Bound state (n, l) in the potential V(r) (Ha): (eps, y), bisection on the node count + Cooley steps."""
+        n_nodes = n - l - 1
+        lo = float(np.min(V + (l + 0.5) ** 2 / (2.0 * r * r))) - 1e-6
+        hi = 0.0
+        e = float(eps_guess) if eps_guess is not None and lo < eps_guess < hi else 0.5 * (lo + hi)
+        y = None
+        for _ in range(max_iter):
+            y, nodes, de = beam._compton_shoot(V, r, h, l, e)
+            if y is None or nodes < n_nodes:
+                lo = e
+                e = 0.5 * (lo + hi)
+                continue
+            if nodes > n_nodes:
+                hi = e
+                e = 0.5 * (lo + hi)
+                continue
+            if de > 0:
+                lo = max(lo, e)
+            else:
+                hi = min(hi, e)
+            e_new = e + de
+            if not (lo < e_new < hi):
+                e_new = 0.5 * (lo + hi)
+            if abs(e_new - e) < tol * max(1.0, abs(e)):
+                e = e_new
+                y, nodes, de = beam._compton_shoot(V, r, h, l, e)
+                break
+            e = e_new
+        return e, y
+
+    @staticmethod
+    def _compton_configuration(Z):
+        """Ground-state (n, l, occupation) shells from xraylib (j-subshells summed, rounding moved to the last)."""
+        import xraylib
+        acc = {}
+        for sh, nl in beam._CPT_XRL_NL.items():
+            try:
+                o = float(xraylib.ElectronConfig(int(Z), sh))
+            except Exception:
+                continue
+            if o > 0:
+                acc[nl] = acc.get(nl, 0.0) + o
+        shells = sorted(((n, l, o) for (n, l), o in acc.items()), key=lambda t: (t[0], t[1]))
+        tot = sum(o for _, _, o in shells)
+        if abs(tot - Z) > 1e-3:
+            raise ValueError(f"xraylib configuration of Z = {Z} holds {tot} electrons")
+        if tot != Z:
+            n_, l_, o = shells[-1]
+            shells[-1] = (n_, l_, o + (Z - tot))
+        return shells
+
+    @staticmethod
+    def _compton_slater_zeff(shells):
+        """Slater's-rules effective charges per (n, l) (initial density of the self-consistent atom only)."""
+        order = [(1, 0), (2, 0), (2, 1), (3, 0), (3, 1), (3, 2), (4, 0), (4, 1), (4, 2), (4, 3), (5, 0), (5, 1),
+                 (5, 2), (5, 3), (6, 0), (6, 1), (6, 2), (7, 0), (7, 1)]
+
+        def group(n_, l_):
+            return (n_, "sp") if l_ <= 1 else (n_, l_)
+        Z = sum(o for _, _, o in shells)
+        occ = {(n_, l_): o for n_, l_, o in shells}
+        out = {}
+        for n_, l_, o in shells:
+            G = group(n_, l_)
+            S = 0.0
+            for (m_, k_), p in occ.items():
+                if group(m_, k_) == G:
+                    S += (p - (1 if (m_, k_) == (n_, l_) else 0)) * (0.30 if n_ == 1 else 0.35)
+                elif order.index((m_, k_)) < order.index((n_, l_)):
+                    S += p * ((0.85 if m_ == n_ - 1 else 1.0) if l_ <= 1 else 1.0)
+            out[(n_, l_)] = max(1.0, Z - S)
+        return out
+
+    @staticmethod
+    def _compton_atom(Z, xc="pw92", coulomb=False, shells=None, n_grid=8000, r_min=1e-6, r_max=60.0, tol=1e-8,
+                      max_scf=400, mix=0.3):
+        """
+        Radial atom on a logarithmic grid (spherical, average-of-configuration occupations).
+        coulomb False: self-consistent nonrelativistic LDA (xc "pw92" or "vwn5"), the xraylib configuration.
+        coulomb True: one-electron orbitals of the bare nucleus -Z/r (hydrogen-like, exact references),
+        shells [(n, l, occupation)] required.
+        Returns dict key, Z, r (bohr), h, shells [{n, l, occ, eps (Ha), P (int P^2 dr = 1)}], n (bohr^-3),
+        E_total (Ha), iterations, converged.  Cached.
+        """
+        Z = int(Z)
+        sh_in = tuple((int(a), int(b), float(c)) for a, b, c in shells) if shells is not None else None
+        key = ("cpt_atom", Z, str(xc), bool(coulomb), sh_in, int(n_grid), float(r_min), float(r_max))
+        v = beam._DB_CACHE.get(key)
+        if v is not None:
+            return v
+        shl = list(sh_in) if sh_in is not None else beam._compton_configuration(Z)
+        x = np.linspace(math.log(r_min), math.log(r_max), int(n_grid))
+        h = float(x[1] - x[0])
+        r = np.exp(x)
+        if coulomb:
+            V = -Z / r
+            orbs = []
+            for n_, l_, o in shl:
+                e, y = beam._compton_solve_radial(V, r, h, n_, l_)
+                orbs.append((n_, l_, o, e, np.sqrt(r) * y))
+            n_d = sum(o * u * u for _, _, o, _, u in orbs) / (4.0 * np.pi * r * r)
+            out = {"key": key, "Z": Z, "r": r, "h": h,
+                   "shells": [{"n": a, "l": b, "occ": c, "eps": e, "P": u} for a, b, c, e, u in orbs],
+                   "n": n_d, "E_total": float(sum(c * e for _, _, c, e, _ in orbs)), "iterations": 0,
+                   "converged": True}
+            beam._DB_CACHE[key] = out
+            return out
+        zeff = beam._compton_slater_zeff(shl)
+        n_d = np.zeros_like(r)
+        for n_, l_, o in shl:
+            zeta = zeff[(n_, l_)] / n_
+            lnP2 = (2 * n_) * np.log(r) - 2.0 * zeta * r + (2 * n_ + 1) * math.log(2.0 * zeta) - math.lgamma(2 * n_ + 1)
+            n_d += o * np.exp(lnP2) / (4.0 * np.pi * r * r)
+
+        def potential(nd):
+            qin = 4.0 * np.pi * np.concatenate([[0.0], np.cumsum(0.5 * (nd[1:] * r[1:] ** 3 + nd[:-1] * r[:-1] ** 3) * h)])
+            t = nd * r * r
+            qout = 4.0 * np.pi * np.concatenate([np.cumsum((0.5 * (t[1:] + t[:-1]) * h)[::-1])[::-1], [0.0]])
+            VH = qin / r + qout
+            return -Z / r + VH + beam._compton_lda_xc(nd, xc)[1], VH
+
+        V, _ = potential(n_d)
+        eps = {}
+        conv = False
+        it = 0
+        orbs = []
+        for it in range(1, int(max_scf) + 1):
+            nd_new = np.zeros_like(r)
+            orbs = []
+            for n_, l_, o in shl:
+                e, y = beam._compton_solve_radial(V, r, h, n_, l_, eps.get((n_, l_)))
+                eps[(n_, l_)] = e
+                u = np.sqrt(r) * y
+                orbs.append((n_, l_, o, e, u))
+                nd_new += o * u * u / (4.0 * np.pi * r * r)
+            V_new, _ = potential(nd_new)
+            n_d = nd_new
+            if np.max(np.abs((V_new - V) * r)) < tol:
+                V = V_new
+                conv = True
+                break
+            V = V + mix * (V_new - V)
+        epsxc, vxc = beam._compton_lda_xc(n_d, xc)
+        _, VH = potential(n_d)
+        w = 4.0 * np.pi * r ** 3 * h
+        E = (sum(o * e for _, _, o, e, _ in orbs) - 0.5 * np.sum(VH * n_d * w) + np.sum((epsxc - vxc) * n_d * w))
+        out = {"key": key, "Z": Z, "r": r, "h": h,
+               "shells": [{"n": a, "l": b, "occ": c, "eps": e, "P": u} for a, b, c, e, u in orbs],
+               "n": n_d, "E_total": float(E), "iterations": it, "converged": conv}
+        beam._DB_CACHE[key] = out
+        return out
+
+    @staticmethod
+    def _compton_w3j000_sq(l1, k, l2):
+        """(l1 k l2; 0 0 0)^2."""
+        key = ("cpt_w3j", l1, k, l2)
+        v = beam._DB_CACHE.get(key)
+        if v is None:
+            from sympy.physics.wigner import wigner_3j
+            v = float(wigner_3j(l1, k, l2, 0, 0, 0)) ** 2
+            beam._DB_CACHE[key] = v
+        return v
+
+    @staticmethod
+    def _compton_diag_msum(l, k):
+        """sum_m (l k l; -m 0 m)^2."""
+        key = ("cpt_w3jm", l, k)
+        v = beam._DB_CACHE.get(key)
+        if v is None:
+            from sympy.physics.wigner import wigner_3j
+            v = float(sum(float(wigner_3j(l, k, l, -m, 0, m)) ** 2 for m in range(-l, l + 1)))
+            beam._DB_CACHE[key] = v
+        return v
+
+    @staticmethod
+    def _compton_ks(l1, l2):
+        return [k for k in range(abs(l1 - l2), l1 + l2 + 1) if (l1 + k + l2) % 2 == 0]
+
+    @staticmethod
+    def _compton_radial_integrals(atom, q_max_perA=60.0, dq_perA=0.02, sub=2):
+        """R[(a, b, k)](q) = int P_a P_b j_k(q r) dr on q (1/A), a <= b in shell order.  Cached per atom."""
+        from scipy.special import spherical_jn
+        key = ("cpt_R", atom["key"], float(q_max_perA), float(dq_perA), int(sub))
+        v = beam._DB_CACHE.get(key)
+        if v is not None:
+            return v
+        r = atom["r"][::sub]
+        w = r * atom["h"] * sub
+        sh = atom["shells"]
+        P = np.array([s["P"][::sub] for s in sh])
+        q_A = np.arange(0.0, q_max_perA + 0.5 * dq_perA, dq_perA)
+        q_b = q_A * beam._CPT_BOHR_A
+        pairs = [(a, b) for a in range(len(sh)) for b in range(a, len(sh))]
+        R = {}
+        for k in range(max(2 * s["l"] for s in sh) + 1):
+            need = [(a, b) for a, b in pairs if k in beam._compton_ks(sh[a]["l"], sh[b]["l"])]
+            if not need:
+                continue
+            out = np.empty((q_A.size, len(need)))
+            Mw = np.stack([P[a] * P[b] * w for a, b in need], axis=1)
+            for i0 in range(0, q_A.size, 400):
+                out[i0:i0 + 400] = spherical_jn(k, np.outer(q_b[i0:i0 + 400], r)) @ Mw
+            for i, (a, b) in enumerate(need):
+                R[(a, b, k)] = out[:, i]
+        v = {"q_A": q_A, "R": R, "shells": [(s["n"], s["l"], s["occ"], s["eps"]) for s in sh]}
+        beam._DB_CACHE[key] = v
+        return v
+
+    @staticmethod
+    def _compton_wh(atom, q_A):
+        """
+        Form factor and Waller-Hartree incoherent function of an atom (dict of _compton_atom, or Z for the
+        LDA atom) at q (1/A), average-of-configuration occupations N_a of g_a = 2(2 l_a + 1) spin orbitals:
+            f(q) = sum_a N_a R_0^aa(q)
+            S(q) = Z - sum_a [N_a/g_a D_a + N_a(N_a - 1)/(g_a(g_a - 1)) (A_aa - D_a)]
+                     - sum_{a != b} N_a N_b/(g_a g_b) A_ab
+            A_ab = 2 (2l_a + 1)(2l_b + 1) sum_k (2k + 1) (l_a k l_b; 000)^2 R_k^ab(q)^2
+            D_a  = 2 (2l_a + 1)^2 sum_k (2k + 1) (l_a k l_a; 000)^2 R_k^aa(q)^2 sum_m (l_a k l_a; -m 0 m)^2
+        Returns f, S, S_shell (pair terms split evenly), f_shell, shells.
+        """
+        at = beam._compton_atom(atom) if not isinstance(atom, dict) else atom
+        tab = beam._compton_radial_integrals(at)
+        q_A = np.atleast_1d(np.asarray(q_A, dtype=np.float64))
+        return beam._compton_wh_core(tab, q_A, q_A, np.ones_like(q_A), np.zeros_like(q_A))
+
+    @staticmethod
+    def _compton_wh_core(tab, q1, q2, cosg, G):
+        """Shared sum of _compton_wh (q1 = q2, cos g = 1, G = 0) and _compton_wh_offdiag."""
+        from scipy.special import eval_legendre
+        sh = tab["shells"]
+        ns = len(sh)
+        same = np.array_equal(q1, q2) and np.all(cosg == 1.0)
+
+        def R(key, q):
+            return np.interp(q, tab["q_A"], tab["R"][key])
+        Pk = {}
+
+        def RR(key, k):
+            if same:
+                return R(key, q1) ** 2
+            if k not in Pk:
+                Pk[k] = eval_legendre(k, cosg)
+            return R(key, q1) * R(key, q2) * Pk[k]
+        X = np.zeros((ns, q1.size))
+        first = np.zeros((ns, q1.size))
+        f_sh = np.zeros((ns, q1.size))
+        for a in range(ns):
+            la, Na = sh[a][1], sh[a][2]
+            ga = 2 * (2 * la + 1)
+            f_sh[a] = Na * R((a, a, 0), q1)
+            first[a] = Na * R((a, a, 0), G)
+            Aaa = np.zeros(q1.size)
+            Da = np.zeros(q1.size)
+            for k in beam._compton_ks(la, la):
+                c = (2 * k + 1) * beam._compton_w3j000_sq(la, k, la) * RR((a, a, k), k)
+                Aaa += 2.0 * (2 * la + 1) ** 2 * c
+                Da += 2.0 * (2 * la + 1) ** 2 * c * beam._compton_diag_msum(la, k)
+            X[a] += Na / ga * Da + max(Na * (Na - 1.0), 0.0) / (ga * (ga - 1.0)) * (Aaa - Da)
+            for b in range(a + 1, ns):
+                lb, Nb = sh[b][1], sh[b][2]
+                gb = 2 * (2 * lb + 1)
+                Aab = np.zeros(q1.size)
+                for k in beam._compton_ks(la, lb):
+                    Aab += (2.0 * (2 * la + 1) * (2 * lb + 1) * (2 * k + 1) * beam._compton_w3j000_sq(la, k, lb)
+                            * RR((a, b, k), k))
+                t = Na * Nb / (ga * gb) * Aab
+                X[a] += t
+                X[b] += t
+        S_sh = first - X
+        return {"f": f_sh.sum(axis=0), "S": S_sh.sum(axis=0), "S_shell": S_sh, "f_shell": f_sh, "shells": sh}
+
+    @staticmethod
+    def _compton_wh_offdiag(atom, q1_A, q2_A, cosg, G_A):
+        """
+        Off-diagonal incoherent function S(q1, q2) of the standing-wave cross terms (|q1|, |q2|, cosine of
+        their angle, |G| = |q1 - q2|), same occupations as _compton_wh:
+            S(q1, q2) = sum_a N_a R_0^aa(G) - X(q1, q2),  X with R_k(q)^2 -> R_k(q1) R_k(q2) P_k(cos g).
+        S(q, q) = S(q).  Returns (S_shell (ns, n), shells).
+        """
+        at = beam._compton_atom(atom) if not isinstance(atom, dict) else atom
+        tab = beam._compton_radial_integrals(at)
+        q1 = np.atleast_1d(np.asarray(q1_A, dtype=np.float64))
+        sh = beam._compton_wh_core(tab, q1, np.broadcast_to(np.asarray(q2_A, np.float64), q1.shape).copy(),
+                                   np.broadcast_to(np.asarray(cosg, np.float64), q1.shape).copy(),
+                                   np.broadcast_to(np.asarray(G_A, np.float64), q1.shape).copy())
+        return sh["S_shell"], sh["shells"]
+
+    @staticmethod
+    def _compton_orbital_profiles(atom, p_max=100.0, n_p=2001):
+        """
+        Shell Compton profiles per electron, J_a(p_z) = 1/2 int_|pz|^inf |chi_a(p)|^2 p dp,
+        chi_a(p) = sqrt(2/pi) int P_a(r) r j_l(p r) dr (p in a.u.); the momentum integral runs on to
+        16 p_max (geometric tail grid), so that J does not drop to 0 at p_max.  Returns (p, J (ns, n_p), shells).
+        """
+        from scipy.special import spherical_jn
+        at = beam._compton_atom(atom) if not isinstance(atom, dict) else atom
+        key = ("cpt_prof", at["key"], float(p_max), int(n_p))
+        v = beam._DB_CACHE.get(key)
+        if v is not None:
+            return v
+        r, h = at["r"], at["h"]
+        p = np.linspace(0.0, float(p_max), int(n_p))
+        pe = np.concatenate([p, np.geomspace(float(p_max) * (1.0 + 0.5 / int(n_p)), 16.0 * float(p_max), 800)])
+        J = []
+        for s in at["shells"]:
+            w = s["P"] * r * r * h
+            chi = np.empty(pe.size)
+            for i0 in range(0, pe.size, 256):
+                pb = pe[i0:i0 + 256]
+                M = spherical_jn(s["l"], np.outer(pb, r))
+                if pb[-1] > p_max:
+                    # beyond p_max only the radii the grid resolves (dr = r h < pi / 4p): the outer part of a
+                    # diffuse orbital adds nothing there but aliasing (a false plateau of J)
+                    rc = np.pi / (4.0 * pb * h)
+                    tap = np.clip(2.0 - 2.0 * r[None, :] / rc[:, None], 0.0, 1.0)
+                    M = M * np.where(pb[:, None] > p_max, tap, 1.0)
+                chi[i0:i0 + 256] = M @ w
+            chi *= math.sqrt(2.0 / math.pi)
+            d = chi * chi * pe
+            cum = np.concatenate([[0.0], np.cumsum(0.5 * (d[1:] + d[:-1]) * np.diff(pe))])
+            J.append(0.5 * (cum[-1] - cum)[:p.size])
+        v = (p, np.array(J), [(s["n"], s["l"], s["occ"], s["eps"]) for s in at["shells"]])
+        beam._DB_CACHE[key] = v
+        return v
+
+    @staticmethod
+    def _compton_heg_S_ideal(k):
+        """Static structure factor of the ideal Fermi gas (Hartree-Fock), k = q / k_F."""
+        k = np.asarray(k, dtype=np.float64)
+        return np.where(k < 2.0, 0.75 * k - k ** 3 / 16.0, 1.0)
+
+    @staticmethod
+    def _compton_heg_params(rs):
+        """
+        Coefficients of S^c_ud(k) and S^c_uu(k) of Gori-Giorgi, Sacchetti & Bachelet (2000) at rs (bohr).
+        c_1-c_3 from the exact small-k expansion, c_4-c_6 and alpha_4^ud, alpha_6^uu the fits (Eqs. 48-55);
+        the remaining coefficients from the exact conditions instead of the printed closed forms (Eqs. 33,
+        44, 45): on-top g_ud(0) = -(3 pi/4) q_F alpha_4^ud, g_uu(0) = 0, cusp g_uu''(0) = (pi/4) q_F alpha_6^uu.
+        """
+        rs = float(rs)
+        qF = beam._CPT_GSB_ALPHA / rs
+        wp = math.sqrt(3.0 / rs ** 3)
+        Ah = 0.5 * beam._CPT_GSB_A
+        Bd = beam._CPT_GSB_B - beam._CPT_GSB_BX2
+        out = {"qF": qF, "wp": wp}
+        for ch, Pp in (("ud", beam._CPT_GSB_UD), ("uu", beam._CPT_GSB_UU)):
+            a = Pp["a"]
+            b = (4.0 / (9.0 * math.pi)) ** (1.0 / 3.0) * math.pi * math.sqrt(3.0 / rs) + Pp["b1"]
+            c = np.zeros(7)
+            c[1] = -3.0 / 8.0
+            c[2] = b * c[1] + qF ** 2 / (4.0 * wp)
+            c[3] = b * b * c[1] / 2.0 + b * qF ** 2 / (4.0 * wp) + 1.0 / 32.0
+            for i, n in enumerate((4, 5, 6)):
+                c[n] = (Pp["lam"][i] + Pp["gam"][i] * rs) / (1.0 + rs ** 1.5)
+
+            def E(j, c=c, b=b):
+                return sum(c[n] * math.factorial(n + j) / b ** (n + j + 1) for n in range(1, 7))
+
+            def Jm(m, p, a=a):
+                return a ** (2 * m + 1 - 2 * p) * math.gamma(m + 0.5) * math.gamma(p - m - 0.5) / (2.0 * math.gamma(p))
+            al = beam._CPT_GSB_ALPHA
+            if ch == "ud":
+                B_ = 0.5 * Bd
+                k1 = 18.0 * math.pi * a * a * Ah / al
+                k2t = math.exp(7.0 / (384.0 * math.pi * a ** 3 * Ah) - 81.0 / (128.0 * math.pi * al ** 3 * Ah)
+                               - B_ / Ah - 0.5)
+                a4 = -4.0 * (1.0 - k1 * rs * math.log(1.0 + k2t / rs)) / (3.0 * math.pi * qF * (1.0 + Pp["k3"] * rs * rs))
+                g0 = -0.75 * math.pi * qF * a4
+                a6 = ((g0 - 1.0) / 3.0 - E(2) - a4 * Jm(6, 7)) / Jm(5, 7)
+                out[ch] = {"a": a, "b": b, "c": c, "alpha4": a4, "alpha6": a6, "g0": g0}
+            else:
+                B_ = beam._CPT_GSB_BX2 + 0.5 * Bd
+                p1 = 33.0 * math.pi * Ah * a ** 4 / al
+                p2 = math.exp(7.0 / (960.0 * math.pi * a ** 5 * Ah) - 81.0 / (128.0 * math.pi * al ** 3 * Ah)
+                              - B_ / Ah - 0.5)
+                a6 = 8.0 * (1.0 - p1 * rs * math.log(1.0 + p2 / rs)) / (5.0 * math.pi * qF * (1.0 + Pp["p3"] * rs * rs))
+                M = np.array([[Jm(5, 9), Jm(6, 9)], [Jm(6, 9), Jm(7, 9)]])
+                rhs = np.array([-E(2) - a6 * Jm(7, 9), 0.4 - 0.25 * math.pi * qF * a6 - E(4) - a6 * Jm(8, 9)])
+                a10, a8 = np.linalg.solve(M, rhs)
+                out[ch] = {"a": a, "b": b, "c": c, "alpha6": a6, "alpha8": float(a8), "alpha10": float(a10)}
+        return out
+
+    @staticmethod
+    def _compton_heg_S(k, rs, model="gsb"):
+        """Static structure factor of the unpolarized electron gas, k = q / k_F; model "gsb" (QMC fit, rs 0.8-10) or "ideal"."""
+        k = np.asarray(k, dtype=np.float64)
+        if model != "gsb":
+            return beam._compton_heg_S_ideal(k)
+        p = beam._compton_heg_params(rs)
+        ud, uu = p["ud"], p["uu"]
+        Sud = (np.exp(-ud["b"] * k) * sum(ud["c"][n] * k ** n for n in range(1, 7))
+               + (ud["alpha6"] * k ** 8 + ud["alpha4"] * k ** 10) / (ud["a"] ** 2 + k * k) ** 7)
+        Suu = (np.exp(-uu["b"] * k) * sum(uu["c"][n] * k ** n for n in range(1, 7))
+               + (uu["alpha10"] * k ** 8 + uu["alpha8"] * k ** 10 + uu["alpha6"] * k ** 12) / (uu["a"] ** 2 + k * k) ** 9)
+        return beam._compton_heg_S_ideal(k) + Sud + Suu
+
+    @staticmethod
+    def _compton_z(symbol):
+        import xraylib
+        return int(xraylib.SymbolToAtomicNumber(str(symbol)))
+
+    @staticmethod
+    def _compton_valence_shells(symbol):
+        """Conduction shells of a metal (configuration order): the outermost-n s and p shells unless they close s2 p6."""
+        if str(symbol) not in beam._CPT_METALS:
+            return []
+        sh = beam._compton_configuration(beam._compton_z(symbol))
+        nmax = max(n for n, _, _ in sh)
+        idx = [i for i, (n, l, _) in enumerate(sh) if n == nmax and l <= 1]
+        occ = {sh[i][1]: sh[i][2] for i in idx}
+        return [] if occ.get(0, 0) == 2 and occ.get(1, 0) == 6 else idx
+
+    @staticmethod
+    def _compton_species_tables(symbol, q_max_perA=60.0, dq_perA=0.02):
+        """
+        Incoherent tables of one species on q (1/A): S_hub (Hubbell S(x, Z), x = q / 4 pi, xraylib, ~q^2 below
+        x = 1e-3), S_lda and S_shell_lda of the LDA atom, S_shell = S_hub split in the LDA proportions,
+        valence (conduction shells), n_val.  Cached.
+        """
+        import xraylib
+        key = ("cpt_species", str(symbol), float(q_max_perA), float(dq_perA))
+        v = beam._DB_CACHE.get(key)
+        if v is not None:
+            return v
+        Z = beam._compton_z(symbol)
+        q = np.arange(0.0, q_max_perA + 0.5 * dq_perA, dq_perA)
+        xs = q / (4.0 * np.pi)
+        S_hub = np.array([xraylib.SF_Compt(Z, float(max(x_, 1e-3))) for x_ in xs])
+        lo = xs < 1e-3
+        i1 = int(np.argmax(~lo))
+        S_hub[lo] = S_hub[i1] * (xs[lo] / xs[i1]) ** 2
+        wh = beam._compton_wh(Z, q)
+        frac = wh["S_shell"] / np.maximum(wh["S"], 1e-300)[None, :]
+        frac[:, 0] = frac[:, 1]
+        vi = beam._compton_valence_shells(symbol)
+        v = {"symbol": str(symbol), "Z": Z, "q_A": q, "S_hub": S_hub, "S_lda": wh["S"],
+             "S_shell_lda": wh["S_shell"], "S_shell": frac * S_hub[None, :], "f_lda": wh["f"],
+             "shells": wh["shells"], "valence": vi, "n_val": float(sum(wh["shells"][i][2] for i in vi))}
+        beam._DB_CACHE[key] = v
+        return v
+
+    @staticmethod
+    def _compton_kF(n_val_perA3):
+        """Fermi wave number (1/A) and rs (bohr) of an electron gas of n electrons / A^3."""
+        n_b = np.asarray(n_val_perA3, dtype=np.float64) * beam._CPT_BOHR_A ** 3
+        return ((3.0 * np.pi ** 2 * n_b) ** (1.0 / 3.0) / beam._CPT_BOHR_A,
+                (3.0 / (4.0 * np.pi * np.maximum(n_b, 1e-300))) ** (1.0 / 3.0))
+
+    @staticmethod
+    def _compton_species_S(symbol, q_A, n_val_perA3=None, model="gsb", parts=False):
+        """
+        Incoherent function of one atom at q (1/A): Hubbell S of the free atom (n_val_perA3 None), or the
+        bound shells plus n_val S_gas(q / k_F) of the conduction electrons at that density (1/A^3; rs
+        clipped to 0.8-10).  parts: (S, S_bound, S_gas).
+        """
+        T = beam._compton_species_tables(symbol)
+        q = np.asarray(q_A, dtype=np.float64)
+        S_sh = np.array([np.interp(q, T["q_A"], s) for s in T["S_shell"]])
+        vi = T["valence"]
+        if n_val_perA3 is None or not vi:
+            S = S_sh.sum(axis=0)
+            return (S, S, np.zeros_like(S)) if parts else S
+        bound = np.delete(S_sh, vi, axis=0).sum(axis=0)
+        rs = float(np.clip(beam._compton_kF(n_val_perA3)[1], 0.8, 10.0))
+        kF = beam._CPT_GSB_ALPHA / rs / beam._CPT_BOHR_A
+        gas = T["n_val"] * beam._compton_heg_S(q / kF, rs, model=model)
+        return (bound + gas, bound, gas) if parts else bound + gas
+
+    @staticmethod
+    def _compton_species_offdiag(symbol, q1_A, q2_A, cosg, G_A, include_valence=None):
+        """
+        Off-diagonal incoherent function of one atom: LDA shells scaled to Hubbell at q = sqrt(q1 q2); the
+        conduction shells of a metal add none (uniform gas) unless include_valence.
+        """
+        T = beam._compton_species_tables(symbol)
+        q1 = np.atleast_1d(np.asarray(q1_A, dtype=np.float64))
+        q2 = np.broadcast_to(np.asarray(q2_A, dtype=np.float64), q1.shape)
+        Ssh, _ = beam._compton_wh_offdiag(T["Z"], q1, q2, cosg, G_A)
+        qm = np.sqrt(q1 * q2)
+        scale = np.interp(qm, T["q_A"], T["S_hub"]) / np.maximum(np.interp(qm, T["q_A"], T["S_lda"]), 1e-300)
+        keep = np.ones(Ssh.shape[0], bool)
+        if T["valence"] and not include_valence:
+            keep[T["valence"]] = False
+        return Ssh[keep].sum(axis=0) * scale
+
+    # -------------------------------------------------------------------------
+    # Relativistic and condensed-matter atoms of the Compton layer.  Dirac-Kohn-Sham radial equations
+    # (point nucleus, LDA with the MacDonald-Vosko relativistic exchange factor) for the free atom and for
+    # the atom in its Wigner-Seitz sphere (atomic-sphere approximation: bound subshells at the band-centre
+    # condition R P'/P = -l, conduction electrons uniform in the sphere).  Waller-Hartree sums in j-subshells.
+    # -------------------------------------------------------------------------
+    _CPT_C = 137.0359895                # speed of light (a.u.), as the NIST atomic reference data
+    _CPT_K_HA = 1.0 / 315775.02480407   # Hartree per kelvin
+    _CPT_TABLE_VERSION = 4
+    # photoemission d bands of the noble metals, eV below E_F (top, bottom)
+    _CPT_D_BAND = {"Cu": (2.0, 5.3), "Ag": (4.0, 7.5), "Au": (2.0, 7.8)}
+
+    @staticmethod
+    def _compton_mv(n, c=None):
+        """MacDonald-Vosko relativistic exchange: (Phi, Psi), eps_x = eps_x^NR Phi, v_x = v_x^NR Psi."""
+        n = np.asarray(n, dtype=np.float64)
+        beta = (3.0 * np.pi ** 2 * np.maximum(n, 1e-300)) ** (1.0 / 3.0) / (beam._CPT_C if c is None else float(c))
+        eta = np.sqrt(1.0 + beta * beta)
+        ash = np.arcsinh(beta)
+        small = beta < 1e-4
+        bb = np.where(small, 1.0, beta)
+        u = np.where(small, 2.0 * beta / 3.0, eta / bb - ash / bb ** 2)
+        return 1.0 - 1.5 * u * u, np.where(small, 1.0 - beta * beta, -0.5 + 1.5 * ash / (bb * eta))
+
+    @staticmethod
+    def _compton_dirac_rk4():
+        """RK4 on x = ln r: dP/dx = -k P + r (2c + (e - V)/c) Q, dQ/dx = -r (e - V)/c P + k Q (numba once)."""
+        f = beam._DB_CACHE.get("cpt_dirac_rk4")
+        if f is not None:
+            return f
+
+        def rk4(V, Vm, r, rm, h, kappa, eps, c, P0, Q0, i0, i1, step):
+            P = np.zeros(V.size)
+            Q = np.zeros(V.size)
+            P[i0] = P0
+            Q[i0] = Q0
+            hh = h * step
+            i = i0
+            while (i - i1) * step < 0:
+                j = i + step
+                im = i if step > 0 else i - 1
+                p, q = P[i], Q[i]
+                a1 = r[i] * (2.0 * c + (eps - V[i]) / c)
+                b1 = r[i] * (eps - V[i]) / c
+                k1p = hh * (-kappa * p + a1 * q)
+                k1q = hh * (-b1 * p + kappa * q)
+                am = rm[im] * (2.0 * c + (eps - Vm[im]) / c)
+                bm = rm[im] * (eps - Vm[im]) / c
+                k2p = hh * (-kappa * (p + 0.5 * k1p) + am * (q + 0.5 * k1q))
+                k2q = hh * (-bm * (p + 0.5 * k1p) + kappa * (q + 0.5 * k1q))
+                k3p = hh * (-kappa * (p + 0.5 * k2p) + am * (q + 0.5 * k2q))
+                k3q = hh * (-bm * (p + 0.5 * k2p) + kappa * (q + 0.5 * k2q))
+                a4 = r[j] * (2.0 * c + (eps - V[j]) / c)
+                b4 = r[j] * (eps - V[j]) / c
+                k4p = hh * (-kappa * (p + k3p) + a4 * (q + k3q))
+                k4q = hh * (-b4 * (p + k3p) + kappa * (q + k3q))
+                P[j] = p + (k1p + 2.0 * k2p + 2.0 * k3p + k4p) / 6.0
+                Q[j] = q + (k1q + 2.0 * k2q + 2.0 * k3q + k4q) / 6.0
+                i = j
+            return P, Q
+        try:
+            import numba
+            f = numba.njit(cache=False)(rk4)
+        except Exception:
+            f = rk4
+        beam._DB_CACHE["cpt_dirac_rk4"] = f
+        return f
+
+    @staticmethod
+    def _compton_midpoints(V):
+        """V at x + h/2 (4-point Lagrange, 3-point at the ends)."""
+        Vm = np.empty(V.size - 1)
+        Vm[1:-1] = (-V[:-3] + 9.0 * V[1:-2] + 9.0 * V[2:-1] - V[3:]) / 16.0
+        Vm[0] = (3.0 * V[0] + 6.0 * V[1] - V[2]) / 8.0
+        Vm[-1] = (3.0 * V[-1] + 6.0 * V[-2] - V[-3]) / 8.0
+        return Vm
+
+    @staticmethod
+    def _compton_dirac_shoot(V, Vm, r, rm, h, kappa, eps, Zn, c, D=None):
+        """
+        Dirac solution at eps: outward to the outer turning point m, inward from the practical infinity
+        (decaying) or, D not None and the practical infinity beyond the last point R, from R with
+        R P'(R)/P(R) = D (D <= -1e5: P(R) = 0); matched in P at m.  (P, Q with int (P^2 + Q^2) dr = 1 on
+        the grid, nodes of P, energy correction c P (Q_out - Q_in) / norm.)
+        """
+        l = kappa if kappa > 0 else -kappa - 1
+        N = r.size
+        g = eps - V - l * (l + 1) / (2.0 * r * r)
+        pos = np.nonzero(g > 0.0)[0]
+        if pos.size == 0:
+            return None, None, -1, None
+        m = int(min(max(pos[-1], 8), N - 5))
+        kap = np.sqrt(np.maximum(-(eps - V[m:]) * (2.0 + (eps - V[m:]) / c ** 2), 0.0))
+        ii = np.nonzero(np.cumsum(kap * r[m:]) * h > 75.0)[0]
+        rk4 = beam._compton_dirac_rk4()
+        gam = math.sqrt(kappa * kappa - (Zn / c) ** 2)
+        P0 = r[0] ** gam
+        Po, Qo = rk4(V, Vm, r, rm, h, float(kappa), eps, c, P0, P0 * (gam + kappa) * c / Zn, 0, m, 1)
+        if ii.size and m + int(ii[0]) < N - 1:
+            i0 = max(m + int(ii[0]), m + 4)
+            lam = math.sqrt(max(-(eps - V[i0]) * (2.0 + (eps - V[i0]) / c ** 2), 1e-30))
+            Pi0, Qi0 = 1e-30, -lam / (2.0 * c + (eps - V[i0]) / c) * 1e-30
+        elif D is None:
+            i0 = N - 1
+            lam = math.sqrt(max(-(eps - V[i0]) * (2.0 + (eps - V[i0]) / c ** 2), 1e-30))
+            Pi0, Qi0 = 1e-30, -lam / (2.0 * c + (eps - V[i0]) / c) * 1e-30
+        elif D <= -1e5:
+            i0, Pi0, Qi0 = N - 1, 0.0, 1.0
+        else:
+            i0 = N - 1
+            Pi0, Qi0 = 1.0, (D + kappa) / r[i0] / (2.0 * c + (eps - V[i0]) / c)
+        Pi, Qi = rk4(V, Vm, r, rm, h, float(kappa), eps, c, Pi0, Qi0, i0, m, -1)
+        if Pi[m] == 0.0 or not np.isfinite(Pi[m]) or not np.isfinite(Po[m]):
+            return None, None, -1, None
+        s = Po[m] / Pi[m]
+        P = np.zeros(N)
+        Q = np.zeros(N)
+        P[:m + 1], Q[:m + 1] = Po[:m + 1], Qo[:m + 1]
+        P[m + 1:i0 + 1], Q[m + 1:i0 + 1] = s * Pi[m + 1:i0 + 1], s * Qi[m + 1:i0 + 1]
+        sg = np.sign(P[1:i0 + 1])
+        sg = sg[sg != 0]
+        nodes = int(np.count_nonzero(sg[1:] != sg[:-1]))
+        f = (P * P + Q * Q) * r
+        norm = float((np.sum(f) - 0.5 * (f[0] + f[-1])) * h)     # trapezoid (orbitals cut at R stay normalized)
+        if not np.isfinite(norm) or norm <= 0:
+            return None, None, nodes, None
+        sq = math.sqrt(norm)
+        return P / sq, Q / sq, nodes, c * P[m] * (Qo[m] - s * Qi[m]) / norm
+
+    @staticmethod
+    def _compton_dirac_solve(V, Vm, r, rm, h, n, kappa, Zn, c, D=None, eps_guess=None, tol=1e-12, max_iter=300):
+        """Bound state (n, kappa): (eps, P, Q), bisection on the node count + energy corrections."""
+        l = kappa if kappa > 0 else -kappa - 1
+        n_nodes = n - l - 1
+        lo = max(float(np.min(V)) - 1.0, -c * c)
+        hi = 0.0 if D is None else float(np.max(V)) + 50.0
+        e = float(eps_guess) if eps_guess is not None and lo < eps_guess < hi else 0.5 * (lo + hi)
+        P = Q = None
+        for _ in range(max_iter):
+            P, Q, nodes, de = beam._compton_dirac_shoot(V, Vm, r, rm, h, kappa, e, Zn, c, D)
+            if P is None or nodes < n_nodes:
+                lo = e
+                e = 0.5 * (lo + hi)
+                continue
+            if nodes > n_nodes:
+                hi = e
+                e = 0.5 * (lo + hi)
+                continue
+            if de > 0:
+                lo = max(lo, e)
+            else:
+                hi = min(hi, e)
+            e_new = e + de
+            if not (lo < e_new < hi):
+                e_new = 0.5 * (lo + hi)
+            if abs(e_new - e) < tol * max(1.0, abs(e)):
+                e = e_new
+                P, Q, nodes, de = beam._compton_dirac_shoot(V, Vm, r, rm, h, kappa, e, Zn, c, D)
+                break
+            e = e_new
+        return e, P, Q
+
+    @staticmethod
+    def _compton_kappa_orbitals(shells):
+        """(n, l, kappa, occupation) with each (n, l) occupation split over j = l -+ 1/2 by 2j + 1."""
+        out = []
+        for n_, l_, o in shells:
+            if l_ == 0:
+                out.append((n_, 0, -1, float(o)))
+            else:
+                out.append((n_, l_, l_, o * l_ / (2 * l_ + 1.0)))
+                out.append((n_, l_, -(l_ + 1), o * (l_ + 1.0) / (2 * l_ + 1.0)))
+        return out
+
+    @staticmethod
+    def _compton_dirac_atom(Z, R=None, conduction=(), xc="pw92", coulomb=False, shells=None, c=None,
+                            n_grid=None, r_min=1e-6, r_max=60.0, tol=1e-8, max_scf=400, mix=0.3, D=None):
+        """
+        Dirac-Kohn-Sham atom (spherical, average-of-configuration occupations split over j by 2j + 1).
+        R None: free atom on [r_min, r_max].  R (bohr): Wigner-Seitz sphere; bound subshells with
+        R P'/P = D (None: -l, band centre) and normalized in the sphere, the conduction shells (n, l) as a
+        uniform density.  coulomb: orbitals of -Z/r (shells required).  Returns dict key, Z, R, r, h,
+        orbs [(n, l, kappa, occ, eps, P, Q)] (bound subshells), n (bohr^-3), Zc, E_total (free atoms),
+        iterations, converged.  Cached.
+        """
+        Z = int(Z)
+        c = beam._CPT_C if c is None else float(c)
+        sh_in = tuple((int(a), int(b), float(o)) for a, b, o in shells) if shells is not None else None
+        cond = tuple(sorted((int(a), int(b)) for a, b in conduction))
+        key = ("cpt_datom", Z, None if R is None else round(float(R), 8), cond, str(xc), bool(coulomb), sh_in, c,
+               n_grid, float(r_min), float(r_max), D)
+        v = beam._DB_CACHE.get(key)
+        if v is not None:
+            return v
+        shl = list(sh_in) if sh_in is not None else beam._compton_configuration(Z)
+        allk = beam._compton_kappa_orbitals(shl)
+        spec = [t for t in allk if (t[0], t[1]) not in set(cond)]
+        Zc = float(Z - sum(t[3] for t in spec))
+        ng = int(n_grid or (8000 if R is None else 6000))
+        x = np.linspace(math.log(r_min), math.log(r_max if R is None else float(R)), ng)
+        h = float(x[1] - x[0])
+        r = np.exp(x)
+        rm = np.exp(x[:-1] + 0.5 * h)
+        w = 4.0 * np.pi * r ** 3 * h
+        if coulomb:
+            V = -Z / r
+            Vm = -Z / rm
+            orbs = []
+            for n_, l_, k_, o in spec:
+                e, P, Q = beam._compton_dirac_solve(V, Vm, r, rm, h, n_, k_, float(Z), c, D)
+                orbs.append((n_, l_, k_, o, e, P, Q))
+            nd = sum(o * (P * P + Q * Q) for _, _, _, o, _, P, Q in orbs) / (4.0 * np.pi * r * r)
+            out = {"key": key, "Z": Z, "R": R, "r": r, "h": h, "orbs": orbs, "n": nd, "Zc": Zc,
+                   "E_total": float(sum(o * e for _, _, _, o, e, _, _ in orbs)), "iterations": 0, "converged": True}
+            beam._DB_CACHE[key] = out
+            return out
+        if R is None:
+            zeff = beam._compton_slater_zeff(shl)
+            nd = np.zeros_like(r)
+            for n_, l_, o in shl:
+                zeta = zeff[(n_, l_)] / n_
+                lnP2 = (2 * n_) * np.log(r) - 2.0 * zeta * r + (2 * n_ + 1) * math.log(2.0 * zeta) - math.lgamma(2 * n_ + 1)
+                nd += o * np.exp(lnP2) / (4.0 * np.pi * r * r)
+            nc = 0.0
+        else:
+            fa = beam._compton_dirac_atom(Z, xc=xc, c=c)
+            nb = np.zeros_like(r)
+            for o in fa["orbs"]:
+                if (o[0], o[1]) not in set(cond):
+                    nb += o[3] * np.interp(r, fa["r"], o[5] ** 2 + o[6] ** 2) / (4.0 * np.pi * r * r)
+            nb *= sum(t[3] for t in spec) / max(float(np.sum(nb * w)), 1e-300)
+            nc = Zc / (4.0 * np.pi * float(R) ** 3 / 3.0)
+            nd = nb + nc
+
+        def potential(nd_):
+            qin = 4.0 * np.pi * np.concatenate([[0.0], np.cumsum(0.5 * (nd_[1:] * r[1:] ** 3 + nd_[:-1] * r[:-1] ** 3) * h)])
+            t = nd_ * r * r
+            qout = 4.0 * np.pi * np.concatenate([np.cumsum((0.5 * (t[1:] + t[:-1]) * h)[::-1])[::-1], [0.0]])
+            VH = qin / r + qout
+            return -Z / r + VH + beam._compton_lda_xc(nd_, xc, rel=True, c=c)[1], VH
+        V, _ = potential(nd)
+        eps = {}
+        conv = False
+        it = 0
+        orbs = []
+        for it in range(1, int(max_scf) + 1):
+            Vm = beam._compton_midpoints(V)
+            nd_new = np.full_like(r, nc)
+            orbs = []
+            for n_, l_, k_, o in spec:
+                e, P, Q = beam._compton_dirac_solve(V, Vm, r, rm, h, n_, k_, float(Z), c,
+                                                    None if R is None else (-float(l_) if D is None else D),
+                                                    eps.get((n_, k_)))
+                eps[(n_, k_)] = e
+                orbs.append((n_, l_, k_, o, e, P, Q))
+                nd_new += o * (P * P + Q * Q) / (4.0 * np.pi * r * r)
+            V_new, _ = potential(nd_new)
+            nd = nd_new
+            if np.max(np.abs((V_new - V) * r)) < tol:
+                V = V_new
+                conv = True
+                break
+            V = V + mix * (V_new - V)
+        E = None
+        if R is None:
+            epsxc, vxc = beam._compton_lda_xc(nd, xc, rel=True, c=c)
+            _, VH = potential(nd)
+            E = float(sum(o * e for _, _, _, o, e, _, _ in orbs) - 0.5 * np.sum(VH * nd * w)
+                      + np.sum((epsxc - vxc) * nd * w))
+        out = {"key": key, "Z": Z, "R": R, "r": r, "h": h, "orbs": orbs, "n": nd, "Zc": Zc, "E_total": E,
+               "iterations": it, "converged": conv}
+        beam._DB_CACHE[key] = out
+        return out
+
+    @staticmethod
+    def _compton_w3j_half_sq(ja2, k, jb2):
+        """(j_a k j_b; 1/2 0 -1/2)^2, j = j2 / 2."""
+        key = ("cpt_w3jh", ja2, k, jb2)
+        v = beam._DB_CACHE.get(key)
+        if v is None:
+            from sympy import Rational
+            from sympy.physics.wigner import wigner_3j
+            v = float(wigner_3j(Rational(ja2, 2), k, Rational(jb2, 2), Rational(1, 2), 0, Rational(-1, 2))) ** 2
+            beam._DB_CACHE[key] = v
+        return v
+
+    @staticmethod
+    def _compton_diag_msum_j(j2, k):
+        """sum_m (j k j; -m 0 m)^2, j = j2 / 2."""
+        key = ("cpt_w3jmh", j2, k)
+        v = beam._DB_CACHE.get(key)
+        if v is None:
+            from sympy import Rational
+            from sympy.physics.wigner import wigner_3j
+            v = float(sum(float(wigner_3j(Rational(j2, 2), k, Rational(j2, 2), Rational(-m2, 2), 0,
+                                          Rational(m2, 2))) ** 2 for m2 in range(-j2, j2 + 1, 2)))
+            beam._DB_CACHE[key] = v
+        return v
+
+    @staticmethod
+    def _compton_wh_poly(atom, q_A, sub=2):
+        """
+        Occupation polynomials of the Waller-Hartree function of Dirac orbitals (j-subshells i of the (n, l)
+        shells s, g_i = 2 j_i + 1, N_i = N_s g_i / 2(2 l_s + 1)), on q (1/A):
+            S_s(q; N) = L_s(q) N_s - sum_t Q_st(q) N_s N_t,
+        A_ij = (2j_i+1)(2j_j+1) sum_k (2k+1) (j_i k j_j; 1/2 0 -1/2)^2 R_k^ij(q)^2, D_i = A_ii-terms times
+        sum_m (j k j; -m 0 m)^2, R_k^ij = int (P_i P_j + Q_i Q_j) j_k(q r) dr (l_i + k + l_j even).
+        Returns q_A, shells [(n, l)], L (ns, nq), Q (ns, ns, nq), f0 (ns, nq) (form factor per electron).
+        """
+        from scipy.special import spherical_jn
+        q_A = np.asarray(q_A, dtype=np.float64)
+        qb = q_A * beam._CPT_BOHR_A
+        orbs = atom["orbs"]
+        if atom.get("R") is not None:
+            sub = 1                  # orbitals cut at R: the grid's own trapezoid rule, as their normalization
+        r = atom["r"][::sub]
+        w = r * atom["h"] * sub
+        if atom.get("R") is not None:
+            w[0] *= 0.5
+            w[-1] *= 0.5
+        nl = []
+        for o in orbs:
+            if (o[0], o[1]) not in nl:
+                nl.append((o[0], o[1]))
+        si = [nl.index((o[0], o[1])) for o in orbs]
+        j2 = [2 * o[1] + 1 if o[2] < 0 else 2 * o[1] - 1 for o in orbs]
+        ns, no = len(nl), len(orbs)
+        need = {}
+        for a in range(no):
+            for b in range(a, no):
+                for k in range(abs(j2[a] - j2[b]) // 2, (j2[a] + j2[b]) // 2 + 1):
+                    if (orbs[a][1] + k + orbs[b][1]) % 2 == 0:
+                        need.setdefault(k, []).append((a, b))
+        Rk = {}
+        for k, prs in need.items():
+            M = np.stack([(orbs[a][5][::sub] * orbs[b][5][::sub] + orbs[a][6][::sub] * orbs[b][6][::sub]) * w
+                          for a, b in prs], axis=1)
+            res = np.empty((qb.size, len(prs)))
+            for i0 in range(0, qb.size, 400):
+                res[i0:i0 + 400] = spherical_jn(k, np.outer(qb[i0:i0 + 400], r)) @ M
+            for i, (a, b) in enumerate(prs):
+                Rk[(a, b, k)] = res[:, i]
+        G = [2 * (2 * l + 1) for _, l in nl]
+        L = np.zeros((ns, qb.size))
+        Qm = np.zeros((ns, ns, qb.size))
+        f0 = np.zeros((ns, qb.size))
+        for a in range(no):
+            s, ga = si[a], j2[a] + 1
+            L[s] += ga / G[s]
+            f0[s] += ga / G[s] * Rk[(a, a, 0)]
+            A = np.zeros(qb.size)
+            Dd = np.zeros(qb.size)
+            for k in range(0, j2[a] + 1):
+                if (a, a, k) not in Rk:
+                    continue
+                cterm = (2 * k + 1) * ga * ga * beam._compton_w3j_half_sq(j2[a], k, j2[a]) * Rk[(a, a, k)] ** 2
+                A += cterm
+                Dd += cterm * beam._compton_diag_msum_j(j2[a], k)
+            L[s] -= (Dd - (A - Dd) / (ga - 1.0)) / G[s]
+            Qm[s, s] += ga * (A - Dd) / (G[s] ** 2 * (ga - 1.0))
+            for b in range(a + 1, no):
+                t, gb = si[b], j2[b] + 1
+                Aab = np.zeros(qb.size)
+                for k in range(abs(j2[a] - j2[b]) // 2, (j2[a] + j2[b]) // 2 + 1):
+                    if (a, b, k) in Rk:
+                        Aab += (2 * k + 1) * ga * gb * beam._compton_w3j_half_sq(j2[a], k, j2[b]) * Rk[(a, b, k)] ** 2
+                # ordered spin-orbital pairs: (i, j) and (j, i), one to each subshell's shell
+                if s == t:
+                    Qm[s, s] += 2.0 * Aab / G[s] ** 2
+                else:
+                    Qm[s, t] += Aab / (G[s] * G[t])
+                    Qm[t, s] += Aab / (G[s] * G[t])
+        return {"q_A": q_A, "shells": nl, "L": L, "Q": Qm, "f0": f0}
+
+    @staticmethod
+    def _compton_poly_S(poly, occ):
+        """Per-shell S_s(q; N) of _compton_wh_poly for shell occupations N (dict (n, l) -> N or a sequence)."""
+        nl = poly["shells"]
+        N = np.array([float(occ.get(s, 0.0)) for s in nl] if isinstance(occ, dict) else occ, dtype=np.float64)
+        return N[:, None] * poly["L"] - N[:, None] * np.einsum("stq,t->sq", poly["Q"], N)
+    # -------------------------------------------------------------------------
+    # Electron gas at finite temperature (a.u.).  Static structure factor
+    #   S(q) = -(T/n) sum_l chi(q, i nu_l),  chi = chi0 / (1 - v_q (1 - G(q)) chi0),  v_q = 4 pi / q^2,
+    # chi0 the finite-T Lindhard function at imaginary frequency, G the static local field of the T = 0 gas that
+    # reproduces the QMC S(q) (Gori-Giorgi et al. 2000), held at G(q_c) (q/q_c)^2 below q_c = 0.5 k_F (the
+    # compressibility form) and fixed in T.  S(q; rs, T) = S_QMC(q; rs) + S_G(q; T) - S_G(q; 0).
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def _compton_gl(n):
+        key = ("cpt_gl", int(n))
+        v = beam._DB_CACHE.get(key)
+        if v is None:
+            v = np.polynomial.legendre.leggauss(int(n))
+            beam._DB_CACHE[key] = v
+        return v
+
+    @staticmethod
+    def _compton_fd_half(eta, n_nodes=400):
+        """Fermi-Dirac integral int_0^inf t^1/2 / (1 + e^(t - eta)) dt (eta > 20: split at t = eta)."""
+        eta = np.atleast_1d(np.asarray(eta, dtype=np.float64))
+        x, w = beam._compton_gl(n_nodes)
+        out = np.empty_like(eta)
+        for i, e in enumerate(eta):
+            if e > 20.0:
+                u = 30.0 * (x + 1.0)
+                wu = 30.0 * w / (1.0 + np.exp(u))
+                out[i] = (2.0 / 3.0 * e ** 1.5 - np.sum(np.where(u < e, wu * np.sqrt(np.maximum(e - u, 0.0)), 0.0))
+                          + np.sum(wu * np.sqrt(e + u)))
+            else:
+                smax = math.sqrt(max(e, 0.0) + 60.0)
+                s = 0.5 * smax * (x + 1.0)
+                out[i] = float(np.sum(0.5 * smax * w * 2.0 * s * s * np.exp(-np.logaddexp(0.0, s * s - e))))
+        return out
+
+    @staticmethod
+    def _compton_fd_n(mu, T):
+        """Density (bohr^-3, both spins) of the ideal Fermi gas at chemical potential mu and T (Ha)."""
+        if T <= 0:
+            return (2.0 * max(mu, 0.0)) ** 1.5 / (3.0 * math.pi ** 2)
+        return math.sqrt(2.0) / math.pi ** 2 * T ** 1.5 * float(beam._compton_fd_half(mu / T)[0])
+
+    @staticmethod
+    def _compton_fd_mu(n, T):
+        """Chemical potential (Ha) of the ideal Fermi gas of density n (bohr^-3) at T (Ha)."""
+        from scipy.optimize import brentq
+        EF = 0.5 * (3.0 * math.pi ** 2 * n) ** (2.0 / 3.0)
+        if T <= 0:
+            return EF
+        lo = min(T * math.log(max(n * (2.0 * math.pi / T) ** 1.5 / 2.0, 1e-300)), EF) - 5.0 * T - 1.0
+        return brentq(lambda m: beam._compton_fd_n(m, T) - n, lo, EF + 5.0 * T + 1.0,
+                      xtol=1e-14 * max(EF, T), rtol=1e-14, maxiter=500)
+
+    @staticmethod
+    def _compton_lindhard_G(k, q, nu):
+        """int_0^k k' ln[((q^2 + 2k'q)^2 + 4nu^2) / ((q^2 - 2k'q)^2 + 4nu^2)] dk' (closed form; 1/nu^2 series
+        to third order where 4nu^2 > 1e3 (q^2 + 2kq)^2)."""
+        k, q, nu = np.broadcast_arrays(np.asarray(k, np.float64), np.asarray(q, np.float64),
+                                       np.asarray(nu, np.float64))
+        c = 2.0 * nu
+        c2 = c * c
+        q2 = q * q
+        wp = q2 + 2.0 * q * k
+        wm = q2 - 2.0 * q * k
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            def Aw(w_):
+                s_ = w_ * w_ + c2
+                return np.where(s_ > 1e-300, 0.5 * s_ * np.log(s_) - 0.5 * w_ * w_, 0.0)
+
+            def Bw(w_):
+                s_ = w_ * w_ + c2
+                at = np.where(c > 0, 2.0 * c * np.arctan(w_ / np.where(c > 0, c, 1.0)), 0.0)
+                return np.where(s_ > 1e-300, w_ * np.log(s_) - 2.0 * w_ + at, 0.0)
+            closed = ((Aw(wp) - q2 * Bw(wp)) - (Aw(wm) - q2 * Bw(wm))) / (4.0 * q2)
+            ic2 = 1.0 / np.where(c2 > 0, c2, 1.0)
+            k3, k5, k7 = k ** 3, k ** 5, k ** 7
+            series = (8.0 * q2 * q * k3 / 3.0 * ic2
+                      - 8.0 * q2 * q * (q2 * q2 * k3 / 3.0 + 4.0 * q2 * k5 / 5.0) * ic2 * ic2
+                      + (8.0 * q2 ** 5 * q * k3 + 64.0 * q2 ** 3 * q ** 3 * k5 + 384.0 / 7.0 * q2 * q ** 5 * k7)
+                      / 3.0 * ic2 ** 3)
+        return np.where(c2 > 1e3 * wp * wp, series, closed)
+
+    @staticmethod
+    def _compton_chi0(q, nu, T, mu, n_nodes=256):
+        """Lindhard function (both spins) at imaginary frequency nu: -(1/2 pi^2 q) int (-df/dk) G(k) dk; T = 0
+        closed form at k_F = sqrt(2 mu)."""
+        q = np.asarray(q, np.float64)
+        nu = np.asarray(nu, np.float64)
+        if T <= 0:
+            return -beam._compton_lindhard_G(math.sqrt(2.0 * mu), q, nu) / (2.0 * math.pi ** 2 * q)
+        ylo = max(-mu / T, -40.0)
+        yhi = max(40.0, ylo + 60.0)
+        x, w = beam._compton_gl(n_nodes)
+        segs = [(ylo, yhi)]
+        if np.ndim(q) == 0:
+            yk = (0.125 * float(q) ** 2 - mu) / T          # k = q/2: log kink of the static term
+            if ylo < yk < yhi:
+                segs = [(ylo, yk), (yk, yhi)]
+        y = np.concatenate([0.5 * (b - a) * (x + 1.0) + a for a, b in segs])
+        e = np.exp(-np.abs(y))
+        wy = np.concatenate([0.5 * (b - a) * w for a, b in segs]) * e / (1.0 + e) ** 2
+        k = np.sqrt(np.maximum(2.0 * (mu + y * T), 0.0))
+        shp = np.broadcast(q, nu).shape
+        G = beam._compton_lindhard_G(k, np.broadcast_to(q, shp)[..., None], np.broadcast_to(nu, shp)[..., None])
+        return -np.sum(G * wy, axis=-1) / (2.0 * math.pi ** 2 * np.broadcast_to(q, shp))
+
+    @staticmethod
+    def _compton_heg_S_G0(q, n, G, n_nu=200):
+        """T = 0 static structure factor with static local field G (array like q): imaginary-frequency integral.
+        Returns S and (nu, dnu, chi0) for reuse."""
+        q = np.atleast_1d(np.asarray(q, np.float64))
+        kF = (3.0 * math.pi ** 2 * n) ** (1.0 / 3.0)
+        t, w = beam._compton_gl(n_nu)
+        t = 0.5 * (t + 1.0)
+        nu0 = (0.5 * q * q + q * kF)[:, None] + math.sqrt(4.0 * math.pi * n)
+        nu = nu0 * t[None, :] / (1.0 - t[None, :])
+        dnu = nu0 * 0.5 * w[None, :] / (1.0 - t[None, :]) ** 2
+        chi0 = beam._compton_chi0(q[:, None], nu, 0.0, 0.5 * kF * kF)
+        v = 4.0 * math.pi / q ** 2
+        Gq = np.broadcast_to(np.asarray(G, np.float64), q.shape)[:, None]
+        chi = chi0 / (1.0 - v[:, None] * (1.0 - Gq) * chi0)
+        return -np.sum(chi * dnu, axis=1) / (n * math.pi), (nu, dnu, chi0)
+
+    @staticmethod
+    def _compton_heg_S_GT(q, n, T, G, mu=None, n_nodes=256, n_tail=96, l_factor=5.0, l_max=400):
+        """Finite-T static structure factor with static local field G: Matsubara terms l <= L, the rest as
+        (1/2 pi T) int_{nu_L + pi T}^inf chi d nu (midpoint rule, relative error ~ (1/L)^2 / 24)."""
+        q = np.atleast_1d(np.asarray(q, np.float64))
+        if mu is None:
+            mu = beam._compton_fd_mu(n, T)
+        kF = (3.0 * math.pi ** 2 * n) ** (1.0 / 3.0)
+        kmax = math.sqrt(2.0 * max(mu, 0.0) + 80.0 * T)
+        wp = math.sqrt(4.0 * math.pi * n)
+        Gq = np.broadcast_to(np.asarray(G, np.float64), q.shape)
+        t, w = beam._compton_gl(n_tail)
+        t = 0.5 * (t + 1.0)
+        w = 0.5 * w
+        out = np.zeros(q.size)
+        for i, qq in enumerate(q):
+            v = 4.0 * math.pi / (qq * qq)
+            scale = 0.5 * qq * qq + qq * max(kmax, kF) + wp
+            L = int(min(max(math.ceil(l_factor * scale / (2.0 * math.pi * T)), 32), l_max))
+            nu = 2.0 * math.pi * T * np.arange(L + 1)
+            c0 = beam._compton_chi0(qq, nu, T, mu, n_nodes)
+            chi = c0 / (1.0 - v * (1.0 - Gq[i]) * c0)
+            acc = chi[0] + 2.0 * np.sum(chi[1:])
+            a = 2.0 * math.pi * T * (L + 0.5)
+            s = max(scale, a)
+            nut = a + s * t / (1.0 - t)
+            c0t = beam._compton_chi0(qq, nut, T, mu, n_nodes)
+            acc += np.sum(c0t / (1.0 - v * (1.0 - Gq[i]) * c0t) * s * w / (1.0 - t) ** 2) / (math.pi * T)
+            out[i] = -T / n * acc
+        return out
+
+    @staticmethod
+    def _compton_heg_G(rs, x_c=0.5):
+        """Static local field G(x = q/k_F) on a grid: inverted from S_QMC at T = 0 for x >= x_c (held at the
+        last well-conditioned value, |dS/dG| > 1e-3, beyond), G(x_c) (x/x_c)^2 below.  Cached per rs."""
+        from scipy.optimize import brentq
+        rs = float(rs)
+        key = ("cpt_hegG", round(rs, 6), float(x_c))
+        v = beam._DB_CACHE.get(key)
+        if v is not None:
+            return v
+        x = np.concatenate([np.linspace(0.02, 0.98, 49), np.linspace(1.0, 6.0, 101)])
+        n = 3.0 / (4.0 * math.pi * rs ** 3)
+        kF = (3.0 * math.pi ** 2 * n) ** (1.0 / 3.0)
+        St = beam._compton_heg_S(x, rs)
+        _, (nu, dnu, chi0) = beam._compton_heg_S_G0(x * kF, n, 0.0)
+        vq = 4.0 * math.pi / (x * kF) ** 2
+        G = np.full(x.size, np.nan)
+        sens = np.zeros(x.size)
+
+        def S_of(i, g):
+            return -np.sum(chi0[i] / (1.0 - vq[i] * (1.0 - g) * chi0[i]) * dnu[i]) / (n * math.pi)
+        for i in range(x.size):
+            ghi = 1.0 + 0.999 / (vq[i] * abs(chi0[i, 0]))
+            if (S_of(i, -20.0) - St[i]) * (S_of(i, ghi) - St[i]) > 0:
+                continue
+            G[i] = brentq(lambda g: S_of(i, g) - St[i], -20.0, ghi, xtol=1e-12, rtol=1e-12)
+            sens[i] = (S_of(i, G[i] + 1e-4) - S_of(i, G[i] - 1e-4)) / 2e-4
+        good = np.isfinite(G) & (np.abs(sens) > 1e-3) & (x >= x_c)
+        idx = np.nonzero(good)[0]
+        i_c, last = int(idx[0]), int(idx[-1])
+        Gm = np.interp(x, x[good], G[good])
+        Gm[x < x[i_c]] = G[i_c] * (x[x < x[i_c]] / x[i_c]) ** 2
+        Gm[x > x[last]] = G[last]
+        v = (x, Gm)
+        beam._DB_CACHE[key] = v
+        return v
+
+    @staticmethod
+    def _compton_heg_S_T(k, rs, theta):
+        """Static structure factor of the unpolarized gas, k = q / k_F, at theta = T / E_F (rs clipped to
+        0.8-10 as the QMC fit; theta <= 1e-4: the QMC S).  Cached on a k grid per (rs, theta)."""
+        k = np.asarray(k, dtype=np.float64)
+        rs = float(np.clip(rs, 0.8, 10.0))
+        if theta <= 1e-4:
+            return beam._compton_heg_S(k, rs)
+        th_c = 0.01                      # below: the correction at th_c times (theta / th_c)^2 (Sommerfeld order)
+        key = ("cpt_hegST", round(rs, 5), float("%.5g" % max(theta, th_c)))
+        v = beam._DB_CACHE.get(key)
+        if v is None:
+            xg = np.concatenate([np.linspace(0.01, 0.2, 12), np.linspace(0.23, 3.0, 90), np.linspace(3.1, 8.0, 50)])
+            n = 3.0 / (4.0 * math.pi * rs ** 3)
+            kF = (3.0 * math.pi ** 2 * n) ** (1.0 / 3.0)
+            Gx, Gv = beam._compton_heg_G(rs)
+            G = np.where(xg < Gx[0], Gv[0] * (xg / Gx[0]) ** 2, np.interp(xg, Gx, Gv))
+            S0, _ = beam._compton_heg_S_G0(xg * kF, n, G)
+            ST = beam._compton_heg_S_GT(xg * kF, n, max(float(theta), th_c) * 0.5 * kF * kF, G)
+            d = ST - S0
+            v = (xg, d)
+            beam._DB_CACHE[key] = v
+        xg, d = v
+        if theta < th_c:
+            d = d * (theta / th_c) ** 2
+        dk = np.interp(k, xg, d, left=0.0, right=0.0)
+        # below the grid: the plasmon limit S -> q^2 / 2 w_p coth(w_p / 2T) scales as the k^2 term
+        lo = k < xg[0]
+        if np.any(lo):
+            dk = np.where(lo, d[0] * (k / xg[0]) ** 2, dk)
+        return beam._compton_heg_S(k, rs) + dk
+
+    @staticmethod
+    def _compton_heg_profile_cdf(p, n, T):
+        """2 int_0^p J dp of the ideal gas at T (Ha): J(pz) = T/(2 pi^2 n) ln(1 + exp((mu - pz^2/2)/T)), per
+        electron (T = 0: 1.5 x - 0.5 x^3, x = p / p_F)."""
+        p = np.asarray(p, np.float64)
+        if T <= 0:
+            return beam._compton_free_cdf(p, (3.0 * math.pi ** 2 * n) ** (1.0 / 3.0))
+        mu = beam._compton_fd_mu(n, T)
+        J = T / (2.0 * math.pi ** 2 * n) * np.logaddexp(0.0, (mu - 0.5 * p * p) / T)
+        C = np.concatenate([[0.0], np.cumsum(0.5 * (J[1:] + J[:-1]) * np.diff(p))]) * 2.0
+        return C / max(C[-1], 1e-300) if C[-1] > 0.999 else C
+    # -------------------------------------------------------------------------
+    # Condensed-matter state of a species at (atomic density, electron temperature): bound shells from the
+    # relativistic atom (free, or in its Wigner-Seitz sphere for metals), thermal occupations of the full
+    # bound shells (rigid bands, one chemical potential for all species), the conduction electrons plus the
+    # thermally freed ones as the finite-T electron gas.  Totals anchored to Hubbell's S(x, Z).
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def _compton_cache_dir():
+        d = os.environ.get("MOSAIC_COMPTON_CACHE") or os.path.join(os.path.expanduser("~"), ".mosaic_cache", "compton")
+        try:
+            os.makedirs(d, exist_ok=True)
+        except Exception:
+            return None
+        return d
+
+    @staticmethod
+    def _compton_state_poly(symbol, R=None, conduction=(), relativistic=True):
+        """
+        Occupation polynomials (_compton_wh_poly) of the bound shells of one species on the species q grid:
+        relativistic (Dirac) or the nonrelativistic LDA atom; R (bohr) the Wigner-Seitz radius (bound shells
+        confined, conduction shells excluded) or None (free atom, all shells).  Memory and disk cache.
+        """
+        Z = beam._compton_z(symbol)
+        cond = tuple(sorted((int(a), int(b)) for a, b in conduction))
+        Rk = None if R is None else round(float(R), 4)
+        key = ("cpt_spoly", str(symbol), Rk, cond, bool(relativistic), beam._CPT_TABLE_VERSION)
+        v = beam._DB_CACHE.get(key)
+        if v is not None:
+            return v
+        import hashlib
+        cdir = beam._compton_cache_dir()
+        path = None
+        if cdir is not None:
+            path = os.path.join(cdir, "poly_" + hashlib.sha1(repr(key).encode()).hexdigest()[:20] + ".npz")
+            if os.path.exists(path):
+                try:
+                    z = np.load(path, allow_pickle=False)
+                    v = {"q_A": z["q_A"], "shells": [tuple(int(t) for t in s) for s in z["shells"]], "L": z["L"],
+                         "Q": z["Q"], "f0": z["f0"], "eps": z["eps"]}
+                    beam._DB_CACHE[key] = v
+                    return v
+                except Exception:
+                    pass
+        T = beam._compton_species_tables(symbol)
+        if relativistic:
+            at = beam._compton_dirac_atom(Z, R=Rk, conduction=cond)
+            v = beam._compton_wh_poly(at, T["q_A"])
+            v["eps"] = np.array([np.mean([o[4] for o in at["orbs"] if (o[0], o[1]) == s]) for s in v["shells"]])
+        else:
+            if R is not None:
+                raise ValueError("the Wigner-Seitz atom is relativistic only")
+            at = beam._compton_atom(Z)
+            shells = [(s["n"], s["l"]) for s in at["shells"]]
+            tab = beam._compton_radial_integrals(at)
+            q = T["q_A"]
+            ns = len(shells)
+            L = np.ones((ns, q.size))
+            Qm = np.zeros((ns, ns, q.size))
+            f0 = np.zeros((ns, q.size))
+            for a, (n_a, l_a) in enumerate(shells):
+                g = 2 * (2 * l_a + 1)
+                Raa = {k: np.interp(q, tab["q_A"], tab["R"][(a, a, k)]) for k in beam._compton_ks(l_a, l_a)}
+                f0[a] = Raa[0]
+                A = sum(2.0 * (2 * l_a + 1) ** 2 * (2 * k + 1) * beam._compton_w3j000_sq(l_a, k, l_a) * Raa[k] ** 2
+                        for k in Raa)
+                Dd = sum(2.0 * (2 * l_a + 1) ** 2 * (2 * k + 1) * beam._compton_w3j000_sq(l_a, k, l_a) * Raa[k] ** 2
+                         * beam._compton_diag_msum(l_a, k) for k in Raa)
+                L[a] -= (Dd - (A - Dd) / (g - 1.0)) / g
+                Qm[a, a] += (A - Dd) / (g * (g - 1.0))
+                for b in range(a + 1, ns):
+                    l_b = shells[b][1]
+                    gb = 2 * (2 * l_b + 1)
+                    Aab = sum(2.0 * (2 * l_a + 1) * (2 * l_b + 1) * (2 * k + 1) * beam._compton_w3j000_sq(l_a, k, l_b)
+                              * np.interp(q, tab["q_A"], tab["R"][(a, b, k)]) ** 2 for k in beam._compton_ks(l_a, l_b))
+                    Qm[a, b] += Aab / (g * gb)
+                    Qm[b, a] += Aab / (g * gb)
+            v = {"q_A": q, "shells": shells, "L": L, "Q": Qm, "f0": f0,
+                 "eps": np.array([s["eps"] for s in at["shells"]])}
+        if path is not None:
+            try:
+                np.savez(path, q_A=v["q_A"], shells=np.array(v["shells"], dtype=np.int64), L=v["L"], Q=v["Q"],
+                         f0=v["f0"], eps=v["eps"])
+            except Exception:
+                pass
+        beam._DB_CACHE[key] = v
+        return v
+
+    @staticmethod
+    def _compton_shell_levels(symbol, conduction_idx):
+        """
+        Bound shells for the thermal occupations: [(index, g, N_cold, E_top, E_bot, thermal)] in Ha from the
+        cold Fermi level.  Noble-metal outer d shells: photoemission band edges (_CPT_D_BAND); others a sharp
+        level at the occupation-weighted xraylib edge.  Only full shells deplete (a partly filled shell's band
+        straddles E_F and keeps its count).
+        """
+        import xraylib
+        Z = beam._compton_z(symbol)
+        sh = beam._compton_configuration(Z)
+        by_nl = {}
+        for sid, nl in beam._CPT_XRL_NL.items():
+            by_nl.setdefault(nl, []).append(sid)
+        dmax = max((n for n, l, _ in sh if l == 2), default=None)
+        out = []
+        for i, (n, l, N) in enumerate(sh):
+            if i in conduction_idx:
+                continue
+            g = 2 * (2 * l + 1)
+            full = N >= g - 1e-9
+            if str(symbol) in beam._CPT_D_BAND and l == 2 and n == dmax:
+                top, bot = beam._CPT_D_BAND[str(symbol)]
+                out.append((i, g, N, -top / beam._CPT_HARTREE_EV, -bot / beam._CPT_HARTREE_EV, full))
+                continue
+            U = []
+            for sid in by_nl.get((n, l), []):
+                try:
+                    e = float(xraylib.EdgeEnergy(Z, sid)) * 1e3
+                    o = float(xraylib.ElectronConfig(Z, sid))
+                except Exception:
+                    continue
+                if e > 0 and o > 0:
+                    U.append((e, o))
+            if not U:
+                out.append((i, g, N, 0.0, 0.0, False))
+                continue
+            Ub = sum(e * o for e, o in U) / sum(o for _, o in U) / beam._CPT_HARTREE_EV
+            out.append((i, g, N, -Ub, -Ub, full))
+        return out
+
+    @staticmethod
+    def _compton_band_occ(mu, T, Etop, Ebot):
+        """Mean occupation per state of a rectangular band [Ebot, Etop] (sharp level when equal) at mu, T (Ha)."""
+        if T <= 0:
+            if Etop - Ebot < 1e-12:
+                return 1.0 if Etop < mu else 0.0
+            return float(np.clip((mu - Ebot) / (Etop - Ebot), 0.0, 1.0))
+        if Etop - Ebot < 1e-9 * max(1.0, abs(Etop)):
+            return float(np.exp(-np.logaddexp(0.0, (Etop - mu) / T)))
+        return float(T / (Etop - Ebot) * (np.logaddexp(0.0, (mu - Ebot) / T) - np.logaddexp(0.0, (mu - Etop) / T)))
+
+    @staticmethod
+    def _compton_occupations(species, n_ion, T):
+        """
+        Thermal occupations of a metal or alloy: species [(fraction, Z_c, levels)], n_ion atoms / bohr^3, T (Ha).
+        Conduction band: free-electron DOS from -E_F0 (E_F0 of the cold conduction density); one chemical
+        potential from neutrality.  Returns mu (Ha from the cold E_F), [[(index, N)]] per species, free
+        electrons Z_f per species, gas density n_e (bohr^-3).
+        """
+        from scipy.optimize import brentq
+        n_c = sum(x * zc for x, zc, _ in species) * n_ion
+        EF0 = 0.5 * (3.0 * math.pi ** 2 * n_c) ** (2.0 / 3.0) if n_c > 0 else 0.0
+        cold = [[(i, N) for i, g, N, *_ in lv] for _, _, lv in species]
+        if T <= 0 or n_c <= 0:
+            return 0.0, cold, [zc for _, zc, _ in species], n_c
+        total = sum(x * (zc + sum(t[2] for t in lv)) for x, zc, lv in species)
+
+        def count(mu):
+            c = beam._compton_fd_n(mu + EF0, T) / n_ion
+            for x, zc, lv in species:
+                for i, g, N, Et, Eb, th in lv:
+                    c += x * (g * beam._compton_band_occ(mu, T, Et, Eb) if th else N)
+            return c - total
+        lo, hi = -EF0 - 50.0 * T - 1.0, 50.0 * T + 1.0
+        while count(lo) > 0:
+            lo = lo * 2.0 - 1.0
+        while count(hi) < 0:
+            hi = hi * 2.0 + 1.0
+        mu = brentq(count, lo, hi, xtol=1e-14, rtol=1e-13, maxiter=400)
+        occ, zf = [], []
+        for x, zc, lv in species:
+            o = [(i, g * beam._compton_band_occ(mu, T, Et, Eb) if th else N) for i, g, N, Et, Eb, th in lv]
+            occ.append(o)
+            zf.append(zc + sum(t[2] for t in lv) - sum(v for _, v in o))
+        return mu, occ, zf, n_ion * sum(x * z for (x, _, _), z in zip(species, zf))
+
+    @staticmethod
+    def _compton_ambient_radius(symbol):
+        """Wigner-Seitz radius (bohr) of the element at its ambient density (xraylib ElementDensity)."""
+        import xraylib
+        Z = beam._compton_z(symbol)
+        n_A3 = float(xraylib.ElementDensity(Z)) * 6.02214076e23 / float(xraylib.AtomicWeight(Z)) * 1e-24
+        return (3.0 / (4.0 * math.pi * n_A3 * beam._CPT_BOHR_A ** 3)) ** (1.0 / 3.0)
+
+    @staticmethod
+    def _compton_state_S(symbol, q_A, occ=None, R=None, n_e=None, Z_f=0.0, T=0.0, relativistic=True, parts=False):
+        """
+        Incoherent function of one atom at q (1/A) in a condensed-matter state:
+            S = S_hub (S_bound^model / S^LDA_free) + Z_f S_gas(q / k_F(n_e); rs, T / E_F)
+        S_bound^model: bound shells (all shells but the conduction shells when Z_f > 0 or n_e given) of the
+        relativistic free atom with occupations occ {index: N} (configuration index; default cold); with R
+        (bohr) below the ambient Wigner-Seitz radius R_0 each shell times S_WS(R) / S_WS(R_0), the change of the
+        shell in the Wigner-Seitz sphere (band-centre condition) from the ambient to the local volume (the free
+        atom is held at and above R_0; DFT valence S of fcc Cu at 1x and 2x density within 2 %, where the
+        sphere's own normalization misses the d tails by ~9 %).  S^LDA_free the nonrelativistic LDA free
+        atom (the anchor of the shell split, as _compton_species_tables).  n_e bohr^-3, T Ha.
+        relativistic False with R, occ None and T = 0: the free-atom shells of b76d99f.  parts: (S, S_bound,
+        S_gas, {configuration index: S_shell}).
+        """
+        Tb = beam._compton_species_tables(symbol)
+        q = np.asarray(q_A, dtype=np.float64)
+        if not relativistic and R is None and occ is None and float(T) <= 0.0:
+            # free-atom shells of b76d99f
+            nv = float(n_e) / beam._CPT_BOHR_A ** 3 if (n_e is not None and Z_f > 0) else None
+            S, bound, gas = beam._compton_species_S(symbol, q, nv, parts=True)
+            if not parts:
+                return S
+            vi = set(Tb["valence"]) if nv is not None else set()
+            return S, bound, gas, {i: np.interp(q, Tb["q_A"], v) for i, v in enumerate(Tb["S_shell"]) if i not in vi}
+        sh = beam._compton_configuration(Tb["Z"])
+        vi = set(Tb["valence"]) if (n_e is not None and Tb["valence"]) else set()
+        cond = tuple((sh[i][0], sh[i][1]) for i in sorted(vi))
+        poly = beam._compton_state_poly(symbol, None, (), relativistic)
+
+        def occ_vec(pl):
+            N_, c_ = [], []
+            for (n_, l_) in pl["shells"]:
+                i = [j for j, t in enumerate(sh) if (t[0], t[1]) == (n_, l_)][0]
+                c_.append(i)
+                N_.append(0.0 if i in vi else float((occ or {}).get(i, sh[i][2])))
+            return N_, c_
+        N, cidx = occ_vec(poly)
+        S_sh = beam._compton_poly_S(poly, N)
+        R0 = beam._compton_ambient_radius(symbol) if (R is not None and relativistic) else None
+        if R0 is not None and float(R) < R0:
+            # compression: each shell's change in the Wigner-Seitz sphere from R_0 to R
+            pR = beam._compton_state_poly(symbol, float(R), cond, True)
+            p0 = beam._compton_state_poly(symbol, R0, cond, True)
+            NR, cR = occ_vec(pR)
+            SR = dict(zip(cR, beam._compton_poly_S(pR, NR)))
+            S0 = dict(zip(cR, beam._compton_poly_S(p0, NR)))
+            for j, i in enumerate(cidx):
+                if i in SR:
+                    a, b = SR[i], S0[i]
+                    ok = np.abs(b) > 1e-12 * max(float(np.max(np.abs(b))), 1e-300)
+                    rat = np.where(ok, a / np.where(ok, b, 1.0), 1.0)
+                    k0 = int(np.argmax(ok))
+                    rat[:k0 + 1] = rat[k0 + 1] if rat.size > k0 + 1 else rat[k0]
+                    S_sh[j] = S_sh[j] * rat
+        anchor = Tb["S_hub"] / np.maximum(Tb["S_lda"], 1e-300)
+        i_c = int(np.searchsorted(Tb["q_A"], 0.1))      # below q = 0.1 1/A Hubbell's S is extrapolated: hold the ratio
+        anchor[:i_c] = anchor[i_c]
+        S_shell = {i: np.interp(q, Tb["q_A"], anchor * v) for i, v in zip(cidx, S_sh) if i not in vi}
+        bound = sum(S_shell.values()) if S_shell else np.zeros_like(q)
+        gas = np.zeros_like(bound)
+        if Z_f > 0 and n_e is not None and n_e > 0:
+            kF_b = (3.0 * math.pi ** 2 * n_e) ** (1.0 / 3.0)
+            rs = (3.0 / (4.0 * math.pi * n_e)) ** (1.0 / 3.0)
+            gas = Z_f * beam._compton_heg_S_T(q * beam._CPT_BOHR_A / kF_b, rs, float(T) / (0.5 * kF_b * kF_b))
+        S = bound + gas
+        return (S, bound, gas, S_shell) if parts else S
+
+    @staticmethod
+    def _compton_energy(E_eV, cos2t):
+        """Free-electron Compton energy (eV)."""
+        return E_eV / (1.0 + E_eV / beam._CPT_MC2_EV * (1.0 - np.asarray(cos2t, dtype=np.float64)))
+
+    @staticmethod
+    def _compton_kn(E_eV, Ep_eV, P):
+        """
+        Klein-Nishina cross-section / r_e^2 of a free electron at rest, summed over final polarizations,
+        for a beam whose Thomson factor at this direction is P (linear e: 1 - (e.n)^2; unpolarized
+        (1 + cos^2 2theta)/2):  (E'/E)^2 [P + (E'/E + E/E' - 2)/2].
+        """
+        r = np.asarray(Ep_eV, dtype=np.float64) / float(E_eV)
+        return r * r * (np.asarray(P, dtype=np.float64) + 0.5 * (r + 1.0 / r - 2.0))
+
+    @staticmethod
+    def _compton_sigma(symbol, E_eV, n_val_perA3=None, n_theta=721):
+        """Incoherent cross-section of one atom (m^2), unpolarized beam: int dOmega r_e^2 KN S(q)."""
+        th = np.linspace(0.0, np.pi, int(n_theta))
+        c = np.cos(th)
+        q = 4.0 * np.pi * np.sin(0.5 * th) * float(E_eV) / 12398.4198
+        S = beam._compton_species_S(symbol, q, n_val_perA3)
+        K = beam._compton_kn(E_eV, beam._compton_energy(E_eV, c), 0.5 * (1.0 + c * c))
+        return float(beam._CPT_RE_M ** 2 * 2.0 * np.pi * np.trapezoid(K * S * np.sin(th), th))
+
+    @staticmethod
+    def _compton_species_profiles(symbol, p_max=100.0, n_p=4001):
+        """
+        Shell Compton profiles for the spectrum: [(nl index, electrons, U eV, p, C(p))], C = 2 int_0^p J dp
+        per electron -> 1; xraylib (Biggs et al., Hartree-Fock) j-subshells, else the LDA orbital profile
+        with U = -eps.  Cached.
+        """
+        import xraylib
+        key = ("cpt_sprof", str(symbol), float(p_max), int(n_p))
+        v = beam._DB_CACHE.get(key)
+        if v is not None:
+            return v
+        Z = beam._compton_z(symbol)
+        T = beam._compton_species_tables(symbol)
+        p = np.linspace(0.0, float(p_max), int(n_p))
+        pl, Jl, _ = beam._compton_orbital_profiles(Z, p_max=p_max, n_p=n_p)
+        nl_index = {(s[0], s[1]): i for i, s in enumerate(T["shells"])}
+
+        def cum(J):
+            F = np.concatenate([[0.0], np.cumsum(0.5 * (J[1:] + J[:-1]) * np.diff(p))])
+            return F / F[-1] if F[-1] > 0 else F
+        out = []
+        for sh, nl in beam._CPT_XRL_NL.items():
+            try:
+                occ = float(xraylib.ElectronConfig(Z, sh))
+            except Exception:
+                continue
+            if occ <= 0 or nl not in nl_index:
+                continue
+            a = nl_index[nl]
+            try:
+                U = float(xraylib.EdgeEnergy(Z, sh)) * 1e3
+            except Exception:
+                U = -float(T["shells"][a][3]) * beam._CPT_HARTREE_EV
+            try:
+                J = np.array([xraylib.ComptonProfile_Partial(Z, sh, float(x_)) for x_ in p])
+                if not np.all(np.isfinite(J)) or J.max() <= 0:
+                    J = None
+            except Exception:
+                J = None
+            if J is None:
+                J = np.interp(p, pl, Jl[a])
+            out.append((a, occ, max(U, 0.0), p, cum(J)))
+        beam._DB_CACHE[key] = out
+        return out
+
+    @staticmethod
+    def _compton_free_cdf(p, pF_au):
+        """2 int_0^p J dp of the free-electron gas, J = 3/(4 pF) (1 - p^2/pF^2)."""
+        x = np.clip(np.asarray(p, dtype=np.float64) / pF_au, 0.0, 1.0)
+        return 1.5 * x - 0.5 * x ** 3
+
+    @staticmethod
+    def _compton_pz(E_eV, Ep_eV, cos2t):
+        """Electron momentum projection p_z (a.u.) of the impulse approximation."""
+        q = np.sqrt(np.maximum(E_eV ** 2 + Ep_eV ** 2 - 2.0 * E_eV * Ep_eV * cos2t, 1e-12))
+        return (E_eV * Ep_eV * (1.0 - cos2t) - beam._CPT_MC2_EV * (E_eV - Ep_eV)) / (beam._CPT_ALPHA * beam._CPT_MC2_EV * q)
+
+    @staticmethod
+    def _compton_ia_weights(entries, E_eV, cos2t, nodes, edges=(), dE=2.0):
+        """
+        Hat weights (len(nodes), len(cos2t)) of the scattered energy E', normalized per angle, from the
+        impulse approximation of each entry: ("bound", w, U, p, C) a shell of weight w (per angle), binding
+        U (eV), cumulative profile C(p); ("gas", w, pF) a free-electron gas.  Each distribution is cut at
+        E - E' > U (gas: E' < E), normalized to 1 and weighted by w.  sum_n w_n T(nodes_n) integrates an
+        exit factor T linear between nodes (no node interval may span an edge).
+        """
+        c = np.atleast_1d(np.asarray(cos2t, dtype=np.float64)).reshape(-1, 1)
+        nodes = np.asarray(nodes, dtype=np.float64)
+        lo, hi = float(nodes[0]), float(nodes[-1])
+        b = np.linspace(lo, hi, max(2, int(np.ceil((hi - lo) / dE)) + 1))
+        ed = np.asarray([e for e in edges if lo + 1.0 < e < hi - 1.0], dtype=np.float64)
+        if ed.size:
+            b = np.unique(np.concatenate([b[np.min(np.abs(b[:, None] - ed[None, :]), axis=1) > 0.5], ed, [lo, hi]]))
+        P = beam._compton_pz(E_eV, b[None, :], c)
+        cdf = np.zeros_like(P)
+        wsum = np.zeros(c.shape[0])
+        for ent in entries:
+            if ent[0] == "gas":
+                _, w, pF = ent
+                w = np.broadcast_to(np.asarray(w, np.float64), (c.shape[0],))
+                pm = beam._compton_pz(E_eV, np.full((1, 1), E_eV), c)[:, 0]
+
+                def C(x, pF=pF):
+                    return 0.5 + 0.5 * np.sign(x) * beam._compton_free_cdf(np.abs(x), pF)
+            else:
+                _, w, U, pg, F = ent
+                if U >= E_eV:
+                    continue
+                w = np.broadcast_to(np.asarray(w, np.float64), (c.shape[0],))
+                pm = beam._compton_pz(E_eV, np.full((1, 1), E_eV - U), c)[:, 0]
+
+                def C(x, pg=pg, F=F):
+                    return 0.5 + 0.5 * np.sign(x) * np.interp(np.abs(x), pg, F)
+            tot = C(pm)
+            cdf += w[:, None] * C(np.minimum(P, pm[:, None])) / np.maximum(tot, 1e-300)[:, None]
+            wsum += w
+        cdf = np.maximum.accumulate(cdf, axis=1)
+        mid = 0.5 * (b[1:] + b[:-1])
+        k = np.clip(np.searchsorted(nodes, mid, side="right") - 1, 0, nodes.size - 2)
+        f = (mid - nodes[k]) / (nodes[k + 1] - nodes[k])
+        A = np.zeros((b.size - 1, nodes.size))
+        r_ = np.arange(b.size - 1)
+        A[r_, k] += 1.0 - f
+        A[r_, k + 1] += f
+        H = (np.diff(cdf, axis=1) @ A).T
+        H[0] += cdf[:, 0]
+        H[-1] += np.maximum(wsum - cdf[:, -1], 0.0)
+        return H / np.maximum(wsum, 1e-300)[None, :]
+
+    @staticmethod
+    def _compton_energy_weights(symbol, E_eV, cos2t, nodes, q_A, n_val_perA3=None, edges=(), dE=2.0):
+        """
+        _compton_ia_weights for one species: each shell weighted by its share of S(q) (j-subshells by
+        occupation); the conduction electrons of a metal as a free-electron gas at the given density.
+        """
+        qv = np.atleast_1d(np.asarray(q_A, dtype=np.float64))
+        T = beam._compton_species_tables(symbol)
+        S_sh = np.array([np.interp(qv, T["q_A"], s) for s in T["S_shell"]])
+        vi = set(T["valence"]) if n_val_perA3 is not None else set()
+        prof = beam._compton_species_profiles(symbol)
+        occ_nl = {}
+        for a, occ, U, pg, F in prof:
+            occ_nl[a] = occ_nl.get(a, 0.0) + occ
+        ents = [("bound", S_sh[a] * (occ / occ_nl[a]), U, pg, F) for a, occ, U, pg, F in prof if a not in vi]
+        if vi:
+            _, _, Sv = beam._compton_species_S(symbol, qv, n_val_perA3, parts=True)
+            pF = float(beam._compton_kF(n_val_perA3)[0]) * beam._CPT_BOHR_A
+            ents.append(("gas", Sv, pF))
+        return beam._compton_ia_weights(ents, E_eV, cos2t, nodes, edges=edges, dE=dE)
+
+    def _sample_species_set(self, sample):
+        """Sorted species labels present in the sample's chunks."""
+        seen = set()
+        for cid in range(1, int(sample.chunk_total or 0) + 1):
+            codes, labels = sample.load_chunk_species(cid, use_gpu=False, codes=True)
+            codes = np.asarray(codes)
+            if codes.size:
+                seen.update(str(labels[int(c)]) for c in np.unique(codes))
+        return sorted(seen)
+
+    def _valence_density_grid(self, sample, stage, ctx, nval, cell_A=15.0, max_cells=20_000_000):
+        """
+        Conduction-electron density (1/A^3) on a grid along the beam (depth) and the beam-grid axes e1, e2:
+        the atoms' conduction electrons (nval {species: electrons}) per cell.  Periodic samples wrap e1, e2
+        on cells that divide the transverse period and split [s_min, s_max] evenly in depth.  Every cell takes
+        the mean of the filled cells (>= half the median count; cells partly outside the sample excluded) of
+        its 3 x 3 x 3 neighbourhood.  Returns axes (rows k_hat, e1, e2), lo, cell (3,), shape, period, rho,
+        full.
+        """
+        from scipy.ndimage import uniform_filter
+        R, T = ctx["R"], ctx["T"]
+        ax3 = np.stack([np.asarray(ctx["k_hat"], np.float64),
+                        np.asarray(self._beam_e1, np.float64), np.asarray(self._beam_e2, np.float64)])
+        chunks = range(1, int(sample.chunk_total or 0) + 1)
+        periodic = bool(ctx["periodic"])
+        if periodic:
+            L1 = float(self._beam_Ny) * float(self._beam_du)
+            L2 = float(self._beam_Nz) * float(self._beam_dv)
+            s0, s1 = float(ctx["s_min_A"]), float(ctx["s_max_A"])
+            lo = np.array([s0, 0.0, 0.0])
+            span = np.array([max(s1 - s0, 1e-6), L1, L2])
+            period = np.array([0.0, L1, L2])
+        else:
+            lo = np.full(3, np.inf)
+            hi = np.full(3, -np.inf)
+            for cid in chunks:
+                u = (np.asarray(sample.load_chunk_positions(cid, use_gpu=False), dtype=np.float64) @ R.T + T) @ ax3.T
+                if u.size:
+                    lo = np.minimum(lo, u.min(axis=0))
+                    hi = np.maximum(hi, u.max(axis=0))
+            span = np.maximum(hi - lo, 1e-6)
+            period = np.zeros(3)
+        cellv = np.full(3, float(cell_A))
+        while np.prod(np.ceil(span / cellv) + 1) > max_cells:
+            cellv = cellv * 1.25
+        if periodic:
+            n = np.maximum(1, np.round(span / cellv)).astype(np.int64)
+            cellv = span / n
+        else:
+            n = (np.ceil(span / cellv) + 1).astype(np.int64)
+        shape = tuple(int(v) for v in n)
+        cnt = np.zeros(int(np.prod(shape)), dtype=np.float64)
+        for cid in chunks:
+            u = (np.asarray(sample.load_chunk_positions(cid, use_gpu=False), dtype=np.float64) @ R.T + T) @ ax3.T - lo
+            if periodic:
+                u[:, 1] = np.mod(u[:, 1], period[1])
+                u[:, 2] = np.mod(u[:, 2], period[2])
+            codes, labels = sample.load_chunk_species(cid, use_gpu=False, codes=True)
+            wl = np.array([float(nval.get(str(s), 0.0)) for s in labels], dtype=np.float64)
+            w = wl[np.asarray(codes, dtype=np.int64)]
+            idx = np.floor(u / cellv).astype(np.int64)
+            for a in range(3):
+                np.clip(idx[:, a], 0, shape[a] - 1, out=idx[:, a])
+            cnt += np.bincount(np.ravel_multi_index(idx.T, shape), weights=w, minlength=cnt.size)
+        cnt = cnt.reshape(shape)
+        filled = cnt > 0
+        thr = 0.5 * float(np.median(cnt[filled])) if filled.any() else 0.0
+        full = filled & (cnt >= thr)
+        mode = ["constant", "wrap", "wrap"] if periodic else "constant"
+        num = uniform_filter(np.where(full, cnt, 0.0), size=3, mode=mode) * 27.0
+        den = uniform_filter(full.astype(np.float64), size=3, mode=mode) * 27.0
+        # every cell: mean of the filled cells of its 3 x 3 x 3 neighbourhood (a single cell holds 7 or 8
+        # lattice planes per axis depending on registry: +-7 % aliasing on crystals)
+        own = np.where(den > 0.5, num / np.maximum(den, 1e-12), cnt)
+        rho = own / float(np.prod(cellv))
+        return {"axes": ax3, "lo": lo, "cell": cellv, "shape": shape, "period": period, "rho": rho,
+                "full": full}
+
+    @staticmethod
+    def _compton_energy_weights_state(symbol, E_eV, cos2t, nodes, q_A, S_shell, Z_f=0.0, n_e=None, T=0.0,
+                                      S_gas=None, edges=(), dE=2.0):
+        """
+        _compton_ia_weights for one species in a state of _compton_state_S: each bound shell weighted by its
+        S (j-subshells by occupation), the gas (Z_f > 0) by S_gas with the ideal-gas profile at T (Ha).
+        S_shell {configuration index: S on q_A}.
+        """
+        qv = np.atleast_1d(np.asarray(q_A, dtype=np.float64))
+        prof = beam._compton_species_profiles(symbol)
+        occ_nl = {}
+        for a, occ, U, pg, F in prof:
+            occ_nl[a] = occ_nl.get(a, 0.0) + occ
+        ents = [("bound", np.asarray(S_shell[a]) * (occ / occ_nl[a]), U, pg, F) for a, occ, U, pg, F in prof
+                if a in S_shell]
+        if Z_f > 0 and n_e is not None and S_gas is not None:
+            if T <= 0:
+                ents.append(("gas", S_gas, (3.0 * math.pi ** 2 * n_e) ** (1.0 / 3.0)))
+            else:
+                kmax = math.sqrt(2.0 * max(beam._compton_fd_mu(n_e, T), 0.0) + 80.0 * T)
+                pg = np.linspace(0.0, kmax, 2001)
+                ents.append(("bound", S_gas, 0.0, pg, beam._compton_heg_profile_cdf(pg, n_e, T)))
+        return beam._compton_ia_weights(ents, E_eV, cos2t, nodes, edges=edges, dE=dE)
+
+    def _compton_temperature_range(self, sample, temp_fn, stride=7):
+        """Per-atom temperatures (K) of a callable on sample-frame positions (A), every stride-th atom."""
+        vals = []
+        for cid in range(1, int(sample.chunk_total or 0) + 1):
+            pos = np.asarray(sample.load_chunk_positions(cid, use_gpu=False), dtype=np.float64)
+            if pos.size:
+                vals.append(np.asarray(temp_fn(pos[::stride]), dtype=np.float64).ravel())
+        return np.concatenate(vals) if vals else np.zeros(0)
+
+    def _compton_pair_bins(self, sample, stage, ctx, depth_bin_A=10.0, dgrid=None, class_rho=None, class_T=None,
+                           temp_fn=None):
+        """
+        Products of the pass-1 beams per depth bin, species and class:
+            W[s][c, p, b] = sum_j w_c(rho_j, T_j) Re(Psi_m(r_j) Psi_m'(r_j)^*),  p = (m, m'), m <= m',
+        Psi_m = E_m exp(2 pi i G_m . r); rho_j the conduction-electron density at atom j (dgrid), T_j the
+        temperature of temp_fn at its sample-frame position; c = i_rho n_T + i_T, w_c bilinear hat weights on
+        log-spaced class_rho and class_T.  Weight-mean depth per bin from sum_m |Psi_m|^2.
+        """
+        cache = ctx["cache"]
+        env_store, beam_info = cache["env_store"], cache["beam_info"]
+        n_final, edges_A = int(cache["n_final"]), cache["edges_A"]
+        M = len(beam_info)
+        pairs = [(m, mp) for m in range(M) for mp in range(m, M)]
+        NyB, NzB = int(self._beam_Ny), int(self._beam_Nz)
+        R, T = ctx["R"], ctx["T"]
+        n0, lo0, hi0 = ctx["face"]
+        db = float(depth_bin_A)
+        nb = max(1, int(np.ceil((hi0 - lo0) / db)) + 1)
+        nR = 1 if class_rho is None else len(class_rho)
+        nT = 1 if class_T is None else len(class_T)
+        nc = nR * nT
+        G_g = cp.asarray(np.array([np.asarray(b["G"], np.float64) for b in beam_info]))
+        n0_g = cp.asarray(n0)
+        use_R = dgrid is not None and nR > 1
+        use_T = temp_fn is not None and nT > 1
+        if use_R:
+            rho_g = cp.asarray(dgrid["rho"].ravel())
+            ax_g = cp.asarray(dgrid["axes"])
+            lo_g = cp.asarray(dgrid["lo"])
+            cell_g = cp.asarray(dgrid["cell"])
+            per = np.asarray(dgrid["period"], dtype=np.float64)
+            shp = dgrid["shape"]
+            l0, l1 = float(np.log(class_rho[0])), float(np.log(class_rho[-1]))
+        if use_T:
+            t0_, t1_ = float(np.log(class_T[0])), float(np.log(class_T[-1]))
+
+        def hat(lv, a, b, n):
+            t = cp.clip((lv - a) / (b - a) * (n - 1), 0.0, n - 1 - 1e-9)
+            i = cp.floor(t).astype(cp.int64)
+            return i, t - i
+        acc = {}
+        for cid in range(1, int(sample.chunk_total or 0) + 1):
+            tbls = self._build_atom_table_for_multislice(
+                sample, stage, edges_A, n_final, only_chunks=[cid], keep_order=True)
+            if tbls is None:
+                continue
+            tbl = tbls[cid]
+            spc = np.asarray(tbl["all_spc"]).astype(str)
+            if spc.size == 0:
+                continue
+            amps = self._sample_envelopes_from_store(
+                env_store, tbl, n_final, NyB, NzB, M, periodic=ctx["periodic"])
+            pos = np.asarray(sample.load_chunk_positions(cid, use_gpu=False), dtype=np.float64)[tbl["order"]]
+            pos_g = cp.asarray(pos @ R.T + T)
+            if use_T:
+                lt = cp.log(cp.maximum(cp.asarray(np.asarray(temp_fn(pos), dtype=np.float64).ravel()), 1e-6))
+                iT0, fT = hat(lt, t0_, t1_, nT)
+                del lt
+            del pos
+            psi = [amps[:, m].astype(cp.complex128) * cp.exp(2j * np.pi * (pos_g @ G_g[m])) for m in range(M)]
+            del amps
+            prods = [cp.real(psi[m] * cp.conj(psi[mp])) for m, mp in pairs]
+            diag_tot = sum(prods[i] for i, (m, mp) in enumerate(pairs) if m == mp)
+            d = pos_g @ n0_g
+            b = cp.clip(cp.floor((d - lo0) / db).astype(cp.int64), 0, nb - 1)
+            if use_R:
+                u = pos_g @ ax_g.T - lo_g[None, :]
+                for ax in (1, 2):
+                    if per[ax] > 0:
+                        u[:, ax] = cp.mod(u[:, ax], float(per[ax]))
+                idx = cp.floor(u / cell_g[None, :]).astype(cp.int64)
+                del u
+                for ax in range(3):
+                    idx[:, ax] = cp.clip(idx[:, ax], 0, shp[ax] - 1)
+                flat = (idx[:, 0] * shp[1] + idx[:, 1]) * shp[2] + idx[:, 2]
+                iR0, fR = hat(cp.log(cp.maximum(rho_g[flat], 1e-12)), l0, l1, nR)
+                del idx, flat
+            for s in np.unique(spc):
+                ms = cp.asarray(np.nonzero(spc == s)[0])
+                A = acc.setdefault(str(s), {"W": cp.zeros((nc, len(pairs), nb)), "D": cp.zeros(nb),
+                                            "Wt": cp.zeros(nb), "n": 0, "nc": cp.zeros(nc)})
+                bb = b[ms]
+                A["Wt"] += cp.bincount(bb, weights=diag_tot[ms], minlength=nb)
+                A["D"] += cp.bincount(bb, weights=diag_tot[ms] * d[ms], minlength=nb)
+                A["n"] += int(ms.size)
+                if nc == 1 or not (use_R or use_T):
+                    for ip in range(len(pairs)):
+                        A["W"][0, ip] += cp.bincount(bb, weights=prods[ip][ms], minlength=nb)
+                    A["nc"][0] += ms.size
+                    continue
+                if use_R:
+                    iRs, fRs = iR0[ms], fR[ms]
+                if use_T:
+                    iTs, fTs = iT0[ms], fT[ms]
+                for cR in range(nR):
+                    wR = (cp.where(iRs == cR, 1.0 - fRs, 0.0) + cp.where(iRs + 1 == cR, fRs, 0.0)) if use_R else None
+                    if wR is not None and float(wR.sum()) == 0.0:
+                        continue
+                    for cT in range(nT):
+                        wT = (cp.where(iTs == cT, 1.0 - fTs, 0.0) + cp.where(iTs + 1 == cT, fTs, 0.0)) if use_T else None
+                        wc = wR if wT is None else (wT if wR is None else wR * wT)
+                        if float(wc.sum()) == 0.0:
+                            continue
+                        c = cR * nT + cT
+                        A["nc"][c] += float(wc.sum())
+                        for ip in range(len(pairs)):
+                            A["W"][c, ip] += cp.bincount(bb, weights=wc * prods[ip][ms], minlength=nb)
+            del psi, prods, diag_tot, pos_g, d, b
+            cp.get_default_memory_pool().free_all_blocks()
+        centres = lo0 + (np.arange(nb) + 0.5) * db
+        out = {}
+        for s, A in acc.items():
+            Wt, D = cp.asnumpy(A["Wt"]), cp.asnumpy(A["D"])
+            out[s] = {"W": cp.asnumpy(A["W"]), "Wt": Wt, "n": A["n"], "n_class": cp.asnumpy(A["nc"]),
+                      "dep": np.where(Wt > 0, D / np.where(Wt > 0, Wt, 1.0), centres)}
+        return {"bins": out, "pairs": pairs, "nb": nb, "db": db, "centres": centres}
+
+    def _exit_sum_rows(self, sample, stage, ctx, pts, spec, dep, W_rows, batch_directions=500_000):
+        """sum_b W[r, b] |D(r_p, d_b)|^2 for every row r of W_rows (n_rows, nb), uncoupled exit (no
+        Kossel branch); exit tables built once per direction batch.  Returns (n_rows, n)."""
+        import types as _types
+        if getattr(self, "_fluor_kern", None) is None:
+            self._fluor_kern = cp.RawModule(code=self._FLUOR_SUM_SRC).get_function("fluor_depth_sum")
+        kern = self._fluor_kern
+        W_rows = np.ascontiguousarray(np.atleast_2d(np.asarray(W_rows, dtype=np.float64)))
+        nr, nb = W_rows.shape
+        dep_g = cp.asarray(np.asarray(dep, dtype=np.float64))
+        S_g = cp.asarray(np.zeros((1, nb, 2)))
+        Wg = [cp.asarray(W_rows[i]) for i in range(nr)]
+        sp = dict(spec, faces=[ctx["face"]], kossel=[], kossel_ranks=1)
+        n = pts.shape[1]
+        out = np.zeros((nr, n), dtype=np.float64)
+        bd = int(batch_directions)
+        blk = 128
+        for a in range(0, n, bd):
+            z = min(n, a + bd)
+            sub = _types.SimpleNamespace(pixel_coordinates=pts[:, a:z])
+            tb = self._outgoing_wave_tables(sample, stage, sub, [], ctx["periodic"], ctx["s_min_A"],
+                                            ctx["s_max_A"], ctx["kernel_radius"], dict(sp, pol="sigma"))
+            tab, kidx = self._fluor_direction_table(tb, [], 0)
+            tab_g, kidx_g = cp.asarray(tab), cp.asarray(kidx)
+            for i in range(nr):
+                o_g = cp.zeros(tab.shape[0], dtype=cp.float64)
+                kern(((tab.shape[0] + blk - 1) // blk,), (blk,),
+                     (np.int32(tab.shape[0]), np.int32(nb), dep_g, Wg[i], S_g, tab_g, kidx_g, o_g))
+                out[i, a:z] = cp.asnumpy(o_g)
+            del tb, tab, kidx, tab_g, kidx_g
+        return out
+
     def scattering_compton(self, sample, detector, stage, polarization=None, S_table=None,
+                           pass1_cache=None, faces="auto", depth_bin_A=10.0, n_energy_groups=16,
+                           shifted_exit=True, energy_profile=True, profile_step=0.02,
+                           supersample=1, far_field_centre=None,
+                           batch_directions=500_000, info=None, model="atomistic",
+                           valence_gas="auto", density_cell_A=15.0, n_density_classes=6,
+                           exit_attenuation="total", incident_attenuation=True, temperature_K=None,
+                           n_temperature_classes=6, relativistic=True, confinement="auto",
+                           thermal_ionization=True, **kwargs):
+        """
+        Compton (incoherent) scattering per pixel (m^2/sr, the units of |psi|^2).
+
+        model "atomistic" (default), per atom j and pass-1 beams m, m' (_compton_ methods):
+            I(p) = r_e^2 sum_j sum_{m,m'} Re[Psi_m(r_j) Psi_m'(r_j)^*] K_mm'(p) S_j(q_m, q_m') X_j(p, E')
+        Psi_m = E_m exp(2 pi i G_m . r_j), q_m = k (r_hat - k_hat_m) the momentum transfer from beam m.
+          S_j(q_m)       incoherent function of atom j in its local state (_compton_state_S): Hubbell's
+                         Hartree-Fock totals (shell split and corrections from Kohn-Sham atoms): bound
+                         shells of the relativistic atom (relativistic); in metals compressed below the
+                         ambient volume each shell changes as in the Wigner-Seitz sphere (confinement
+                         "auto": the valence_gas species); conduction electrons (valence_gas) plus the
+                         electrons freed from full bound shells at the electron temperature
+                         (thermal_ionization, rigid bands, one chemical potential) as the electron gas at
+                         the local density and temperature (QMC S at T = 0, finite-T Lindhard with a static
+                         local field).  Local density:
+                         cells of density_cell_A, n_density_classes log-spaced classes; temperature_K: None
+                         (cold), kelvin, or a callable of sample-frame positions (A, (n, 3)) giving kelvin
+                         per atom (n_temperature_classes log-spaced classes); bilinear class weights.
+          S_j(q_m, q_m') standing-wave cross terms of the bound shells (free atom, scaled by the state's
+                         bound S at sqrt(q_m q_m'); the gas adds none).
+          K_m            Klein-Nishina factor of beam m with its polarization (None: P = 1, as the
+                         kernels), K_mm' = sqrt(K_m K_m').
+          X_j            exit through the averaged crystal at E': impulse-approximation spectrum per
+                         shell (binding cutoffs; the gas with its profile at the temperature), exit
+                         absorption from photoabsorption plus incoherent scattering (exit_attenuation
+                         "total"; "photo": f'' only).
+        incident_attenuation: a pass 1 run here adds the incoherent losses to Im chi_0
+        (diffuse_absorption incoherent); with a given pass1_cache it is recorded only.
+        valence_gas: "auto" (metals, when every species is one), True (metal species), False, or
+        {species: bool}.  relativistic False, confinement False, thermal_ionization False and
+        temperature_K None give the free-atom shells of b76d99f.
+        model "independent": the free-atom layer of 7147007 (Hubbell S at the incident-beam angle,
+        |Psi|^2 excitation, Klein-Nishina for an unpolarized beam times P).
+        """
+        if str(model).lower() in ("independent", "v1", "free"):
+            return self._scattering_compton_v1(
+                sample, detector, stage, polarization=polarization, S_table=S_table, pass1_cache=pass1_cache,
+                faces=faces, depth_bin_A=depth_bin_A, n_energy_groups=n_energy_groups,
+                shifted_exit=shifted_exit, energy_profile=energy_profile, profile_step=profile_step,
+                supersample=supersample, far_field_centre=far_field_centre,
+                batch_directions=batch_directions, info=info, **kwargs)
+        import time as _time
+        kw = dict(kwargs)
+        own_pass1 = not (isinstance(pass1_cache, dict) and "env_store" in pass1_cache)
+        if incident_attenuation and own_pass1:
+            da = kw.get("diffuse_absorption")
+            if da is None or da is False:
+                kw["diffuse_absorption"] = {"elastic": False, "incoherent": True}
+            elif isinstance(da, dict):
+                kw["diffuse_absorption"] = dict(da, incoherent=True)
+            elif isinstance(da, str):
+                kw["diffuse_absorption"] = {"incoherent": True}
+        ctx = self._pass1_context(sample, detector, stage, pass1_cache, faces, kw)
+        t0 = _time.time()
+        try:
+            cache = ctx["cache"]
+            beam_info = cache["beam_info"]
+            M = len(beam_info)
+            E = float(self._energy)
+            lam_A = float(self._wavelength) * 1e10
+            k = 2.0 * np.pi / lam_A
+            k_hat = ctx["k_hat"]
+            khat = []
+            for b in beam_info:
+                v = k * k_hat + 2.0 * np.pi * np.asarray(b["G"], dtype=np.float64)
+                khat.append(v / np.linalg.norm(v))
+            species = self._sample_species_set(sample)
+            if isinstance(valence_gas, dict):
+                gas_sp = {s: bool(valence_gas.get(s, False)) and bool(self._compton_valence_shells(s)) for s in species}
+            elif valence_gas == "auto":
+                allm = all(s in self._CPT_METALS for s in species)
+                gas_sp = {s: allm and bool(self._compton_valence_shells(s)) for s in species}
+            else:
+                gas_sp = {s: bool(valence_gas) and bool(self._compton_valence_shells(s)) for s in species}
+            use_gas = any(gas_sp.values())
+            conf_sp = {s: (gas_sp[s] if confinement == "auto" else bool(confinement) and gas_sp[s]) for s in species}
+            dgrid, class_rho = None, None
+            nval = {s: (self._compton_species_tables(s)["n_val"] if gas_sp[s] else 0.0) for s in species}
+            if use_gas:
+                dgrid = self._valence_density_grid(sample, stage, ctx, nval, density_cell_A)
+                rv = dgrid["rho"][dgrid["full"]]
+                rv = rv[rv > 0]
+                lo_r, hi_r = float(np.percentile(rv, 0.1)), float(np.percentile(rv, 99.9))
+                if hi_r / lo_r - 1.0 < 0.02 or int(n_density_classes) < 2:
+                    class_rho = np.array([float(np.mean(rv))])
+                else:
+                    class_rho = np.exp(np.linspace(np.log(lo_r), np.log(hi_r), int(n_density_classes)))
+            temp_fn, class_T = None, None
+            if temperature_K is not None and use_gas:
+                if callable(temperature_K):
+                    tv = self._compton_temperature_range(sample, temperature_K)
+                    tv = tv[tv > 0]
+                    lo_t, hi_t = float(np.percentile(tv, 0.1)), float(np.percentile(tv, 99.9))
+                    if hi_t / lo_t - 1.0 < 0.02 or int(n_temperature_classes) < 2:
+                        class_T = np.array([float(np.mean(tv))])
+                    else:
+                        temp_fn = temperature_K
+                        class_T = np.exp(np.linspace(np.log(lo_t), np.log(hi_t), int(n_temperature_classes)))
+                else:
+                    class_T = np.array([float(temperature_K)])
+            pb = self._compton_pair_bins(sample, stage, ctx, depth_bin_A, dgrid, class_rho, class_T, temp_fn)
+            bins, pairs = pb["bins"], pb["pairs"]
+            nR = 1 if class_rho is None else len(class_rho)
+            nT = 1 if class_T is None else len(class_T)
+            nc = nR * nT
+            n_tot = float(sum(b["n"] for b in bins.values()))
+            frac = {s: b["n"] / n_tot for s, b in bins.items()}
+            # class states: occupations (one chemical potential), Wigner-Seitz radius, gas density, temperature
+            Zc = {s: (self._compton_species_tables(s)["n_val"] if gas_sp.get(s, False) else 0.0) for s in bins}
+            Zc_mean = sum(frac[s] * Zc[s] for s in bins)
+            lv = {s: (self._compton_shell_levels(s, set(self._compton_species_tables(s)["valence"]))
+                      if (gas_sp.get(s, False) and thermal_ionization) else None) for s in bins}
+            qg = self._compton_species_tables(sorted(bins)[0])["q_A"]
+            states = {}
+            for iR in range(nR):
+                for iT in range(nT):
+                    c = iR * nT + iT
+                    T_ha = 0.0 if class_T is None else float(class_T[iT]) * self._CPT_K_HA
+                    occ_s, zf_s, n_e, R_ws = {}, {}, None, None
+                    if use_gas:
+                        n_ion_b = float(class_rho[iR]) / max(Zc_mean, 1e-300) * self._CPT_BOHR_A ** 3
+                        R_ws = (3.0 / (4.0 * np.pi * n_ion_b)) ** (1.0 / 3.0)
+                        spl = [s for s in bins if gas_sp.get(s, False)]
+                        sp_list = [(frac[s], Zc[s], lv[s] if lv[s] is not None else []) for s in spl]
+                        mu, occ, zf, n_e = self._compton_occupations(sp_list, n_ion_b, T_ha if thermal_ionization else 0.0)
+                        if not thermal_ionization:
+                            n_e = n_ion_b * Zc_mean
+                        for s, o, z in zip(spl, occ, zf):
+                            occ_s[s] = dict(o)
+                            zf_s[s] = z
+                    for s in bins:
+                        g = gas_sp.get(s, False)
+                        S, Sb, Sg, Ssh = self._compton_state_S(
+                            s, qg, occ=(occ_s.get(s) if (thermal_ionization and T_ha > 0) else None),
+                            R=(R_ws if conf_sp.get(s, False) else None),
+                            n_e=(n_e if g else None), Z_f=(zf_s.get(s, 0.0) if g else 0.0), T=T_ha,
+                            relativistic=relativistic, parts=True)
+                        states[(s, c)] = {"S": S, "S_bound": Sb, "S_gas": Sg, "S_shell": Ssh,
+                                          "Z_f": zf_s.get(s, 0.0) if g else 0.0, "n_e": n_e if g else None,
+                                          "T": T_ha, "R_ws": R_ws if conf_sp.get(s, False) else None}
+            # bound S of the free atom (b76d99f shells), the reference of the off-diagonal scaling
+            ref_bound = {}
+            for s in bins:
+                if gas_sp.get(s, False):
+                    ref_bound[s] = self._compton_species_S(s, qg, float(class_rho[0]), parts=True)[1]
+                else:
+                    ref_bound[s] = self._compton_species_S(s, qg)
+            pts, Ny, Nz, ns = self._detector_points(detector, supersample)
+            centre = (k_hat * 0.5 * (ctx["s_min_A"] + ctx["s_max_A"]) if far_field_centre is None
+                      else np.asarray(far_field_centre, dtype=np.float64))
+            rel = pts - centre[:, None]
+            r_hat = rel / np.linalg.norm(rel, axis=0, keepdims=True)
+            npx = r_hat.shape[1]
+            c2 = [np.clip(khat[m] @ r_hat, -1.0, 1.0) for m in range(M)]
+            q = [k * np.sqrt(np.maximum(2.0 * (1.0 - c2[m]), 0.0)) for m in range(M)]
+            Ec = [self._compton_energy(E, c2[m]) for m in range(M)]
+            # Thomson polarization factor per beam: the beam's linear polarization projected normal to k_m
+            if polarization is None or polarization is False:
+                P = [np.ones(npx) for _ in range(M)]
+            elif str(polarization).lower() == "unpolarized":
+                P = [0.5 * (1.0 + c2[m] ** 2) for m in range(M)]
+            else:
+                p_deg, ex, ey, ez = self._polarization_state()
+                e0 = np.array([ex, ey, ez], dtype=np.float64)
+                P = []
+                for m in range(M):
+                    em = e0 - (e0 @ khat[m]) * khat[m]
+                    em = em / max(np.linalg.norm(em), 1e-30)
+                    er = em @ r_hat
+                    P.append((1.0 - p_deg) * 0.5 * (1.0 + c2[m] ** 2) + p_deg * (1.0 - er * er))
+            K = [self._compton_kn(E, Ec[m], P[m]) for m in range(M)]
+            # incoherent functions per (species, class, pair), times K and the pair factor
+            base = {}
+            for s in bins:
+                for c in range(nc):
+                    st = states[(s, c)]
+                    for ip, (m, mp) in enumerate(pairs):
+                        if m == mp:
+                            S = np.interp(q[m], qg, st["S"])
+                            fac = 1.0
+                            Kp = K[m]
+                        else:
+                            qa, qb = q[m], q[mp]
+                            va = r_hat - khat[m][:, None]
+                            vb = r_hat - khat[mp][:, None]
+                            cosg = np.sum(va * vb, axis=0) / np.maximum(
+                                np.linalg.norm(va, axis=0) * np.linalg.norm(vb, axis=0), 1e-30)
+                            G = k * float(np.linalg.norm(khat[mp] - khat[m]))
+                            qm_ = np.sqrt(qa * qb)
+                            scale = np.interp(qm_, qg, st["S_bound"]) / np.maximum(np.interp(qm_, qg, ref_bound[s]), 1e-300)
+                            S = self._compton_species_offdiag(s, qa, qb, cosg, G,
+                                                              include_valence=not gas_sp.get(s, False)) * scale
+                            fac = 2.0
+                            Kp = np.sqrt(K[m] * K[mp])
+                        if S_table is not None and s in S_table:
+                            xs, Ss = (np.asarray(v, dtype=np.float64) for v in S_table[s])
+                            qq = q[m] if m == mp else np.sqrt(q[m] * q[mp])
+                            S = S * np.interp(qq / (4.0 * np.pi), xs, Ss) / np.maximum(self._compton_species_S(s, qq), 1e-300)
+                        base[(s, c, ip)] = fac * Kp * S
+            # energy nodes and per-shell weights on an angle grid
+            ed_all = sorted({float(e) for s in bins for e in self._edge_energies_eV(s)})
+            c_lo = float(min(np.min(v) for v in c2))
+            c_hi = float(max(np.max(v) for v in c2))
+            cg = np.cos(np.linspace(np.arccos(c_lo), np.arccos(c_hi), 512))
+            qgr = k * np.sqrt(np.maximum(2.0 * (1.0 - cg), 0.0))
+            if not shifted_exit:
+                nodes = np.array([E])
+            else:
+                nodes = self._compton_nodes(E, c_lo, ed_all, float(profile_step))
+            H = {}
+            for s in bins:
+                for c in range(nc):
+                    st = states[(s, c)]
+                    if not shifted_exit:
+                        h = np.ones((1, cg.size))
+                    elif not energy_profile:
+                        h = self._compton_node_weights([], E, cg, nodes, ed_all)
+                    else:
+                        h = self._compton_energy_weights_state(
+                            s, E, cg, nodes, qgr, {i: np.interp(qgr, qg, v) for i, v in st["S_shell"].items()},
+                            Z_f=st["Z_f"], n_e=st["n_e"], T=st["T"],
+                            S_gas=np.interp(qgr, qg, st["S_gas"]) if st["Z_f"] > 0 else None, edges=ed_all)
+                    low = h < 1e-5
+                    moved = np.sum(np.where(low, h, 0.0), axis=0)
+                    h[low] = 0.0
+                    h[np.argmax(h, axis=0), np.arange(h.shape[1])] += moved
+                    H[(s, c)] = h
+            chi0_in = self._averaged_chi(sample, stage, ctx["s_min_A"], ctx["s_max_A"], [],
+                                         ctx["kernel_radius"], ctx["periodic"], cache=ctx["cache"])[0]
+
+            def _F(e, inc):
+                f = self._species_factors(list(frac), np.zeros(1), e)
+                val = sum(frac[s] * complex(f[s][0]) for s in frac)
+                if inc:
+                    lam_m = 12398.4198 / float(e) * 1e-10
+                    val -= 1j * sum(frac[s] * self._compton_sigma(s, float(e)) / (2.0 * self._CPT_RE_M * lam_m)
+                                    for s in frac)
+                return val
+
+            F_in = _F(E, False)
+            inc_exit = str(exit_attenuation).lower() == "total"
+            total = np.zeros(npx)
+            n_rows = 0
+            for n_i, En in enumerate(nodes):
+                hn = {(s, c, m): np.interp(c2[m], cg, H[(s, c)][n_i])
+                      for s in bins for c in range(nc) for m in range(M)}
+                act = np.zeros(npx, dtype=bool)
+                for v in hn.values():
+                    act |= v > 0.0
+                idx = np.nonzero(act)[0]
+                if idx.size == 0:
+                    continue
+                chi0_g = chi0_in * (E / En) ** 2 * _F(En, inc_exit) / F_in
+                spec = {"chi0": chi0_g, "energy_eV": float(En), "fresnel": True, "far_field_centre": centre}
+                for s, bs in bins.items():
+                    rows, coefs = [], []
+                    for c in range(nc):
+                        for ip, (m, mp) in enumerate(pairs):
+                            w = bs["W"][c, ip]
+                            if not np.any(w):
+                                continue
+                            h = hn[(s, c, m)] if m == mp else 0.5 * (hn[(s, c, m)] + hn[(s, c, mp)])
+                            rows.append(w)
+                            coefs.append(base[(s, c, ip)][idx] * h[idx])
+                    if not rows:
+                        continue
+                    X = self._exit_sum_rows(sample, stage, ctx, pts[:, idx], spec, bs["dep"], np.array(rows),
+                                            batch_directions=batch_directions)
+                    total[idx] += np.sum(np.array(coefs) * X, axis=0)
+                    n_rows += len(rows)
+            I = self._CPT_RE_M ** 2 * total
+            if info is not None:
+                info.update({"model": "atomistic", "M": M, "pairs": pairs, "n_atoms": n_tot,
+                             "species": species, "valence_gas": {s: bool(v) for s, v in gas_sp.items()},
+                             "confinement": {s: bool(v) for s, v in conf_sp.items()},
+                             "relativistic": bool(relativistic), "thermal_ionization": bool(thermal_ionization),
+                             "class_rho_perA3": None if class_rho is None else [float(v) for v in class_rho],
+                             "class_rs_bohr": (None if class_rho is None else
+                                               [float(self._compton_kF(v)[1]) for v in class_rho]),
+                             "class_T_K": None if class_T is None else [float(v) for v in class_T],
+                             "class_atoms": {s: [float(v) for v in b["n_class"]] for s, b in bins.items()},
+                             "class_Z_f": {s: [float(states[(s, c)]["Z_f"]) for c in range(nc)] for s in bins},
+                             "class_n_e_perA3": [None if states[(sorted(bins)[0], c)]["n_e"] is None else
+                                                 float(states[(sorted(bins)[0], c)]["n_e"]) / self._CPT_BOHR_A ** 3
+                                                 for c in range(nc)],
+                             "density_cell_A": None if dgrid is None else [float(v) for v in dgrid["cell"]],
+                             "chi0_beam": [float(np.real(chi0_in)), float(np.imag(chi0_in))],
+                             "face": [list(map(float, ctx["face"][0])), float(ctx["face"][1]), float(ctx["face"][2])],
+                             "energy_nodes": int(len(nodes)), "exit_rows": int(n_rows),
+                             "exit_attenuation": "total" if inc_exit else "photo",
+                             "incident_attenuation": bool(incident_attenuation) if own_pass1 else "from pass1_cache",
+                             "t_pass1_s": ctx["t_pass1_s"], "t_s": _time.time() - t0})
+            return I.reshape(-1, ns * ns).mean(axis=1).reshape(Nz, Ny)
+        finally:
+            if ctx["own_cache"]:
+                self.release_pass1_cache(ctx["cache"])
+
+    def _scattering_compton_v1(self, sample, detector, stage, polarization=None, S_table=None,
                            pass1_cache=None, faces="auto", depth_bin_A=10.0, n_energy_groups=16,
                            shifted_exit=True, energy_profile=True, profile_step=0.02,
                            supersample=1, far_field_centre=None,
@@ -8059,6 +10293,17 @@ void fluor_depth_sum(const int nd, const int nb,
         kw_dyn = {k: v for k, v in kwargs.items() if k in dyn_keys}
         if any(k in F for k in ("fluorescence", "tds_analytic", "compton")):
             kw_dyn.setdefault("target_phase_step", 0.03)     # shared pass 1: -dphi^2/6 excitation bias
+        cs = F.get("compton")
+        if (isinstance(cs, dict) and str(cs.get("model", "atomistic")).lower() == "atomistic"
+                and cs.get("incident_attenuation", True)):
+            # incoherent losses of the beams in the shared pass 1 (elastic and layers alike)
+            da = kw_dyn.get("diffuse_absorption", F.get("diffuse_absorption"))
+            if da is None or da is False:
+                kw_dyn["diffuse_absorption"] = {"elastic": False, "incoherent": True}
+            elif isinstance(da, dict):
+                kw_dyn["diffuse_absorption"] = dict(da, incoherent=True)
+            elif isinstance(da, str):
+                kw_dyn["diffuse_absorption"] = {"incoherent": True}
         kw_kin = {k: v for k, v in kwargs.items() if k in kin_keys}
         own = not isinstance(pass1_cache, dict)
         cache = pass1_cache if isinstance(pass1_cache, dict) else {}
