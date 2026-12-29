@@ -4,12 +4,87 @@
 import os
 import gc
 import json
+import importlib.resources as pkg_resources
 from Logging import logging
 import numpy as np
 try:
     import cupy as cp
 except ImportError:
     cp = None
+import databases.scattering
+
+# Elemental lens materials: molar mass (g/mol) and density (g/cm^3).
+_LENS_MATERIALS = {
+    'Be': (9.012182, 1.848),
+    'Al': (26.981539, 2.699),
+    'Si': (28.0855, 2.329),
+    'C':  (12.0107, 3.515),    # diamond
+    'Ni': (58.6934, 8.908),
+}
+_R_E = 2.8179403262e-15        # classical electron radius (m)
+_N_A = 6.02214076e23           # Avogadro constant (1/mol)
+_HC_EV_M = 1.239841984332e-6   # h c (eV m)
+_TABLE_CACHE = {}
+
+
+def _scattering_table(database_name, kind):
+    """Parse an f0 ('f0') or f1f2 ('f1f2') table of databases.scattering once.
+
+    Same format and parsing as beam.parse_f0_db_all / parse_f1f2_db_all:
+    element sections start with "#S"; f0 rows hold 11 Waasmaier-Kirfel
+    parameters, f1f2 rows hold [Energy_eV, f', f''].
+    """
+    key = (kind, database_name)
+    if key in _TABLE_CACHE:
+        return _TABLE_CACHE[key]
+    table, element, rows = {}, None, []
+    with pkg_resources.open_text(databases.scattering, database_name) as fh:
+        for line in fh:
+            if line.startswith('#S'):
+                if kind == 'f1f2' and element is not None and rows:
+                    table[element] = np.array(rows, dtype=np.float64)
+                element, rows = line.split()[2].strip(), []
+            elif not line.startswith('#') and element is not None:
+                vals = [float(v) for v in line.split()]
+                if kind == 'f0' and len(vals) == 11:
+                    table[element] = np.array(vals, dtype=np.float64)
+                elif kind == 'f1f2' and len(vals) == 3:
+                    rows.append(vals)
+        if kind == 'f1f2' and element is not None and rows:
+            table[element] = np.array(rows, dtype=np.float64)
+    _TABLE_CACHE[key] = table
+    return table
+
+
+_LENSLET_KERNEL = None
+
+
+def _crl_lenslet_kernel():
+    """Elementwise CUDA kernel for one lenslet's transmission (built once).
+
+    out = exp(ka t) (cos(kp t) + i sin(kp t)) with t = (x^2 + y^2)/R + web,
+    ka = -k beta, kp = -k delta, and 0 outside r_ap^2 when r_ap2 > 0; x and y
+    broadcast as a row and a column. Arithmetic in FP64, result complex64.
+    """
+    global _LENSLET_KERNEL
+    if _LENSLET_KERNEL is None:
+        _LENSLET_KERNEL = cp.ElementwiseKernel(
+            'float64 x, float64 y, float64 inv_R, float64 web, float64 ka, float64 kp, float64 r_ap2',
+            'complex64 out',
+            '''
+            double r2 = x * x + y * y;
+            if (r_ap2 > 0.0 && r2 > r_ap2) {
+                out = complex<float>(0.0f, 0.0f);
+            } else {
+                double t = r2 * inv_R + web;
+                double a = exp(ka * t);
+                double s, c;
+                sincos(kp * t, &s, &c);
+                out = complex<float>((float)(a * c), (float)(a * s));
+            }
+            ''',
+            'mosaic_crl_lenslet')
+    return _LENSLET_KERNEL
 
 # -----------------------------------------------------------------------------
 # Class
@@ -22,6 +97,7 @@ class optics(logging):
     __log_top__ = (
         "add_free_space",
         "add_CRL_box",
+        "add_CRL_stack",
         "add_bragg_magnifier_2b",
         "add_aperture",
         "add_fresnel_zone_plate",
@@ -469,7 +545,246 @@ class optics(logging):
         E_out = xp.array(field, dtype=xp.complex64, copy=True)
         E_out[~mask] = 0.0
         return E_out
-    
+
+    @staticmethod
+    def lens_material_constants(material, wavelength_m, density_g_cm3=None,
+                                molar_mass_g_mol=None,
+                                f1f2_database='f1f2_CromerLiberman.dat',
+                                f0_database='f0_WaasKirf.dat'):
+        """
+        Refractive decrement and absorption index of an elemental lens material.
+
+        delta = r_e lambda^2 n_a (f0(0) + f') / (2 pi) and
+        beta = r_e lambda^2 n_a f'' / (2 pi), with f0(0) from the
+        Waasmaier-Kirfel fit and f', f'' interpolated from the f1f2 table at
+        the photon energy, as the transmission engine does.
+
+        f'' accounts for photoabsorption only. For light lens materials at hard
+        X-ray energies Compton scattering dominates the attenuation (Be at
+        17 keV: about 0.12 1/cm photoelectric of about 0.3 1/cm in total), so
+        pass mu_per_m to add_CRL_stack when the total transmission matters.
+
+        Args:
+            material (str): Element symbol, e.g. 'Be'.
+            wavelength_m (float): Wavelength in meters.
+            density_g_cm3 (float or None): Density; defaults to the built-in
+                value for Be, Al, Si, C (diamond) and Ni.
+            molar_mass_g_mol (float or None): Molar mass; same default.
+            f1f2_database (str): f', f'' table in databases.scattering. Its f1
+                column must hold f' (true for the default Cromer-Liberman table).
+            f0_database (str): Waasmaier-Kirfel f0 table.
+
+        Returns:
+            tuple[float, float]: (delta, beta).
+        """
+        mat = str(material)
+        if density_g_cm3 is None or molar_mass_g_mol is None:
+            if mat not in _LENS_MATERIALS:
+                raise ValueError(f"No built-in density and molar mass for '{mat}'; "
+                                 "pass density_g_cm3 and molar_mass_g_mol.")
+            m_def, rho_def = _LENS_MATERIALS[mat]
+            molar_mass_g_mol = m_def if molar_mass_g_mol is None else molar_mass_g_mol
+            density_g_cm3 = rho_def if density_g_cm3 is None else density_g_cm3
+        lam = float(wavelength_m)
+        energy_ev = _HC_EV_M / lam
+        f0p = _scattering_table(f0_database, 'f0')[mat]
+        f0_zero = float(np.sum(f0p[0:5]) + f0p[5])
+        tab = _scattering_table(f1f2_database, 'f1f2')[mat]
+        f1 = float(np.interp(energy_ev, tab[:, 0], tab[:, 1]))
+        f2 = float(np.interp(energy_ev, tab[:, 0], tab[:, 2]))
+        n_at = float(density_g_cm3) * 1e6 / float(molar_mass_g_mol) * _N_A   # atoms / m^3
+        pref = _R_E * lam ** 2 * n_at / (2.0 * np.pi)
+        return pref * (f0_zero + f1), pref * f2
+
+    @staticmethod
+    def crl_stack_rtm(number, radius_um, spacing_mm, delta, mu_per_m=0.0,
+                      object_distance_m=None, wavelength_m=None):
+        """
+        Paraxial ray-transfer-matrix properties of a CRL of N lenslets.
+
+        Follows Simons et al. (2017, J. Synchrotron Rad. 24, 392): the stack is
+        N symmetric cells, a drift T/2, a thin lenslet of focal length
+        f1 = R / (2 delta), and a drift T/2, so it is N*T long. With
+        cos(phi) = 1 - T/(2 f1) the stack matrix is
+        [[cos N phi, g sin N phi], [-sin N phi / g, cos N phi]], g = f1 sin phi.
+        This is the reference add_CRL_stack is validated against.
+
+        Args:
+            number (int): Number of lenslets N.
+            radius_um (float): Apex radius of each parabolic surface, um.
+            spacing_mm (float): Lenslet pitch T, mm.
+            delta (float): Refractive decrement of the lens material.
+            mu_per_m (float): Intensity attenuation coefficient, 1/m; > 0 adds
+                the Gaussian-aperture results.
+            object_distance_m (float or None): Object distance from the
+                entrance, m; adds the imaging results.
+            wavelength_m (float or None): Wavelength, m; with an object
+                distance and mu_per_m, adds the point-spread width.
+
+        Returns:
+            dict:
+                f1_m, phi, matrix: lenslet focal length, cell phase advance,
+                    2x2 stack matrix;
+                f_eff_m: effective focal length, from the principal plane;
+                bfd_m: back focal distance from the exit of the stack;
+                f_thin_m, bfd_thin_m: the thin-lens values f1/N and
+                    f1/N - N T/2 (a thin lens at the centre of the stack);
+                sigma_a_m: RMS radius of the Gaussian intensity aperture at
+                    the entrance for a parallel beam (mu_per_m > 0);
+                image_distance_m, magnification: image distance from the exit
+                    and lateral magnification (object_distance_m given);
+                sigma_in_m: entrance aperture for rays from the object point;
+                psf_sigma_object_m: RMS width of the intensity point-spread
+                    function referred to the object plane,
+                    lambda d1 / (4 pi sigma_in).
+
+        Raises:
+            ValueError: Fewer than one lenslet, a radius that is not positive,
+                or delta = 0 (no refraction, so no focal length).
+        """
+        N = int(number)
+        R = float(radius_um) * 1e-6
+        T = float(spacing_mm) * 1e-3
+        if N < 1:
+            raise ValueError(f"a CRL stack needs at least one lenslet, got number = {number}")
+        if not (np.isfinite(R) and R > 0.0):
+            raise ValueError(f"the lenslet radius must be positive, got radius_um = {radius_um}")
+        if not (np.isfinite(float(delta)) and float(delta) != 0.0):
+            raise ValueError(f"delta must be a nonzero finite number (a lens without refraction "
+                             f"has no focal length), got delta = {delta}")
+        f1 = R / (2.0 * float(delta))
+        drift_half = np.array([[1.0, 0.5 * T], [0.0, 1.0]])
+        lens = np.array([[1.0, 0.0], [-1.0 / f1, 1.0]])
+        cell = drift_half @ lens @ drift_half
+        phi = float(np.arccos(1.0 - T / (2.0 * f1)))
+        M = np.linalg.matrix_power(cell, N)
+        A, B, C, D = M[0, 0], M[0, 1], M[1, 0], M[1, 1]
+        out = {
+            'f1_m': f1, 'phi': phi, 'matrix': M,
+            'f_eff_m': -1.0 / C,
+            'bfd_m': -A / C,
+            'f_thin_m': f1 / N,
+            'bfd_thin_m': f1 / N - 0.5 * N * T,
+        }
+        # Ray state just before each lenslet: P(T/2) cell^(n-1).
+        before = []
+        acc = np.eye(2)
+        for _ in range(N):
+            before.append(drift_half @ acc)
+            acc = cell @ acc
+        mu = float(mu_per_m or 0.0)
+        if mu > 0.0:
+            # Intensity transmission exp(-mu sum_n y_n^2 / R) of a ray entering
+            # at height y0: Gaussian in y0.
+            s_par = sum(P[0, 0] ** 2 for P in before)
+            out['sigma_a_m'] = float(np.sqrt(R / (2.0 * mu * s_par)))
+        if object_distance_m is not None:
+            d1 = float(object_distance_m)
+            d2 = -(A * d1 + B) / (C * d1 + D)
+            out['image_distance_m'] = float(d2)
+            out['magnification'] = float(A + d2 * C)
+            if mu > 0.0:
+                s_obj = sum((P[0, 0] + P[0, 1] / d1) ** 2 for P in before)
+                sig_in = float(np.sqrt(R / (2.0 * mu * s_obj)))
+                out['sigma_in_m'] = sig_in
+                if wavelength_m is not None:
+                    out['psf_sigma_object_m'] = float(wavelength_m) * d1 / (4.0 * np.pi * sig_in)
+        return out
+
+    def _crl_delta_beta(self, crl, wavelength):
+        """(delta, beta) of a 'crl stack' component at this wavelength,
+        honouring the delta, beta and mu_per_m overrides."""
+        delta, beta = crl.get('delta'), crl.get('beta')
+        if delta is None or beta is None:
+            d_tab, b_tab = self.lens_material_constants(
+                crl.get('material', 'Be'), wavelength,
+                density_g_cm3=crl.get('density_g_cm3'),
+                molar_mass_g_mol=crl.get('molar_mass_g_mol'),
+                f1f2_database=crl.get('f1f2_database', 'f1f2_CromerLiberman.dat'))
+            delta = d_tab if delta is None else delta
+            beta = b_tab if beta is None else beta
+        mu = crl.get('mu_per_m')
+        if mu is not None and np.isfinite(float(mu)) and float(mu) > 0.0:
+            # Amplitude attenuation exp(-mu t / 2) = exp(-k beta t)
+            beta = float(mu) * float(wavelength) / (4.0 * np.pi)
+        return float(delta), float(beta)
+
+    def _apply_crl_stack(self, field, dx, dy, crl, wavelength, propagate_free_space,
+                         use_gpu=True, index=0):
+        """
+        Apply a compound refractive lens lens by lens.
+
+        Each lenslet multiplies the field by exp(-k (beta + i delta) t(r)),
+        with the material thickness t(r) = r^2/R + web of a bi-parabolic lens,
+        and by its circular aperture when one is set. The field is propagated
+        with propagate_free_space over T/2 before the first lenslet, T between
+        lenslets and T/2 after the last, the cell convention of crl_stack_rtm.
+
+        Args:
+            field (array-like): Complex field, shape (Ny, Nx).
+            dx (float): Pixel size along x in meters.
+            dy (float): Pixel size along y in meters.
+            crl (dict): A 'crl stack' component (see add_CRL_stack).
+            wavelength (float): Wavelength in meters.
+            propagate_free_space (callable): As in apply_stack.
+            use_gpu (bool): Use CuPy when available.
+            index (int): 1-based component index, for log messages.
+
+        Returns:
+            array: Complex64 field at the exit of the stack.
+        """
+        on_gpu = bool(use_gpu and cp is not None)
+        xp = cp if on_gpu else np
+        lam = float(wavelength)
+        k_val = 2.0 * np.pi / lam
+        N = int(crl['number'])
+        R = float(crl['radius_um']) * 1e-6
+        T = float(crl['spacing_mm']) * 1e-3
+        web = float(crl.get('web_um', 0.0) or 0.0) * 1e-6
+        ap_um = crl.get('aperture_um')
+        r_ap = 0.5 * float(ap_um) * 1e-6 if ap_um else None
+        delta, beta = self._crl_delta_beta(crl, lam)
+
+        rtm = self.crl_stack_rtm(N, crl['radius_um'], crl['spacing_mm'], delta)
+        self._log("normal",
+                  f"Component {index}: CRL stack, N={N}, R={crl['radius_um']} um, "
+                  f"T={crl['spacing_mm']} mm, {crl.get('material', 'Be')}: delta={delta:.4e}, "
+                  f"beta={beta:.3e}; f1={rtm['f1_m']:.4g} m, f_eff={rtm['f_eff_m']:.4g} m "
+                  f"(thin lens {rtm['f_thin_m']:.4g} m), focus {rtm['bfd_m']:.4g} m after the exit")
+        # One lenslet, and the whole stack in the thin-lens estimate.
+        self._check_quadratic_phase_sampling(index, "CRL stack lenslet", k_val, rtm['f1_m'],
+                                             dx, dy, field.shape, r_limit=r_ap)
+        self._check_quadratic_phase_sampling(index, "CRL stack (whole stack)", k_val,
+                                             rtm['f_eff_m'], dx, dy, field.shape, r_limit=r_ap)
+
+        Ny, Nx = int(field.shape[0]), int(field.shape[1])
+        x = (xp.arange(Nx, dtype=xp.float64) - (Nx - 1) / 2.0) * float(dx)
+        y = (xp.arange(Ny, dtype=xp.float64) - (Ny - 1) / 2.0) * float(dy)
+        if on_gpu:
+            # One fused pass: FP64 arithmetic, complex64 result, no grid-sized
+            # temporaries (the NumPy-style expression below needs about six).
+            lenslet = _crl_lenslet_kernel()(
+                x[None, :], y[:, None], 1.0 / R, web, -k_val * beta, -k_val * delta,
+                (r_ap * r_ap) if r_ap is not None else -1.0)
+        else:
+            R2 = x[None, :] ** 2 + y[:, None] ** 2
+            lenslet = xp.exp(-k_val * (R2 / R + web) * (beta + 1j * delta)).astype(xp.complex64)
+            if r_ap is not None:
+                lenslet[R2 > r_ap * r_ap] = 0.0
+            del R2
+
+        def _prop(F, z):
+            F = propagate_free_space(F, dx, dy, z)
+            if (not on_gpu) and cp is not None and isinstance(F, cp.ndarray):
+                F = F.get()
+            return xp.asarray(F, dtype=xp.complex64)
+
+        E = _prop(xp.asarray(field, dtype=xp.complex64), 0.5 * T)
+        for n in range(N):
+            E = E * lenslet
+            E = _prop(E, T if n < N - 1 else 0.5 * T)
+        return E
+
     def _check_quadratic_phase_sampling(self, index, label, k_val, f, dx, dy,
                                         shape, r_limit=None):
         """
@@ -585,6 +900,12 @@ class optics(logging):
                     E, dx, dy, elem, wavelength=lam, use_gpu=on_gpu
                 )
 
+            elif kind == "crl stack":
+                E = self._apply_crl_stack(
+                    E, dx, dy, elem, lam, propagate_free_space,
+                    use_gpu=on_gpu, index=i + 1
+                )
+
             elif kind == "bragg magnifier 2b":
                 self._log("normal", f"Component {i+1}: bragg magnifier, Mx={elem.get('magnification_x')}, My={elem.get('magnification_y')}")
                 E = self._apply_bragg_magnifier_2b(
@@ -675,6 +996,12 @@ class optics(logging):
                     comp["absorption_sigma"] = float(comp.get("absorption_sigma", np.inf))
                     comp["mu_per_m"] = float(comp.get("mu_per_m", 0.0))
                     comp["radius_of_curvature_m"] = float(comp.get("radius_of_curvature_m", np.inf))
+                elif kind == "crl stack":
+                    comp["number"] = int(comp.get("number", 1))
+                    comp["radius_um"] = float(comp.get("radius_um", 50.0))
+                    comp["spacing_mm"] = float(comp.get("spacing_mm", 1.0))
+                    comp["web_um"] = float(comp.get("web_um", 0.0) or 0.0)
+                    comp["length_m"] = comp["number"] * comp["spacing_mm"] * 1e-3
                 elif kind == "bragg magnifier 2b":
                     comp["magnification_x"] = float(comp.get("magnification_x", 1.0))
                     comp["magnification_y"] = float(comp.get("magnification_y", 1.0))
@@ -791,7 +1118,61 @@ class optics(logging):
             'mu_per_m'       : float(mu_per_m),
             'radius_of_curvature_m': float(radius_of_curvature_m)
         })
-        
+
+    def add_CRL_stack(self, number, radius_um, spacing_mm, material='Be',
+                      aperture_um=None, web_um=0.0, density_g_cm3=None,
+                      molar_mass_g_mol=None, delta=None, beta=None,
+                      mu_per_m=None, f1f2_database='f1f2_CromerLiberman.dat'):
+        """
+        Add a compound refractive lens modelled lens by lens.
+
+        Each of the N bi-parabolic lenslets applies its phase
+        exp(-i k delta t(r)), its absorption exp(-k beta t(r)) and its aperture,
+        with t(r) = r^2/R + web; the field is propagated over the pitch T
+        between lenslets. The stack occupies N*T along the beam (cells
+        T/2 | lenslet | T/2), so a following free-space segment is measured
+        from its exit. Unlike add_CRL_box (the thin-lens limit), this
+        reproduces the thick-lens focusing of long CRLs; crl_stack_rtm gives
+        the ray-transfer-matrix reference of Simons et al. (2017).
+
+        delta and beta are computed at the beam energy from MOSAIC's f0, f'
+        and f'' tables (lens_material_constants) unless given. f'' covers
+        photoabsorption only; mu_per_m sets the total intensity attenuation
+        (including Compton scattering) instead.
+
+        Args:
+            number (int): Number of lenslets N.
+            radius_um (float): Apex radius R of each parabolic surface, um.
+            spacing_mm (float): Lenslet pitch T, mm.
+            material (str): Element symbol of the lens material. Default 'Be'.
+            aperture_um (float or None): Physical aperture diameter 2 R0, um;
+                None for no hard aperture.
+            web_um (float): Minimum (apex) thickness of each lenslet, um.
+            density_g_cm3, molar_mass_g_mol (float or None): Material constants
+                for elements without built-in values.
+            delta, beta (float or None): Fixed optical constants, overriding
+                the tables.
+            mu_per_m (float or None): Intensity attenuation coefficient, 1/m,
+                overriding beta.
+            f1f2_database (str): f', f'' table in databases.scattering.
+        """
+        self._components.append({
+            'kind'            : 'crl stack',
+            'number'          : int(number),
+            'radius_um'       : float(radius_um),
+            'spacing_mm'      : float(spacing_mm),
+            'material'        : str(material),
+            'aperture_um'     : None if aperture_um is None else float(aperture_um),
+            'web_um'          : float(web_um),
+            'density_g_cm3'   : None if density_g_cm3 is None else float(density_g_cm3),
+            'molar_mass_g_mol': None if molar_mass_g_mol is None else float(molar_mass_g_mol),
+            'delta'           : None if delta is None else float(delta),
+            'beta'            : None if beta is None else float(beta),
+            'mu_per_m'        : None if mu_per_m is None else float(mu_per_m),
+            'f1f2_database'   : str(f1f2_database),
+            'length_m'        : int(number) * float(spacing_mm) * 1e-3,
+        })
+
     def add_bragg_magnifier_2b(self, magnification_x, magnification_y,
                             reflectivity=1.0, phase_shift=0.0,
                             order=1, pad_mode='zeros', conserve_energy=True):
@@ -1024,6 +1405,7 @@ class optics(logging):
         default_colors = {
             'free space': '#cfd8dc',        # light gray
             'lens box': '#ffcc80',          # orange-ish
+            'crl stack': '#ffb74d',         # darker orange
             'aperture': '#90caf9',          # light blue
             'bragg magnifier 2b': '#a5d6a7',# light green
             'custom': "#e93600"             # blue-gray
@@ -1083,6 +1465,10 @@ class optics(logging):
                 if n is not None and fmm is not None:
                     return f"lens box, N={int(n)}, f={float(fmm):.4g} mm"
                 return "lens box"
+            if kl == 'crl stack':
+                return (f"CRL stack, N={int(comp.get('number', 0))}, "
+                        f"R={float(comp.get('radius_um', 0.0)):.4g} um, "
+                        f"T={float(comp.get('spacing_mm', 0.0)):.4g} mm")
             if kl == 'aperture':
                 wmm = comp.get('width', None)
                 shape = comp.get('type', comp.get('shape', 'square'))
