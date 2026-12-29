@@ -353,11 +353,11 @@ class detector(logging):
         if detector_metadata["shape"] is not None:
             self._shape = tuple(detector_metadata["shape"])
         if detector_metadata["pixel_size"] is not None:
-            self._pixel_size = np.array(detector_metadata["pixel_size"], dtype=np.float32)
+            self._pixel_size = np.array(detector_metadata["pixel_size"], dtype=np.float64)
         if detector_metadata["center"] is not None:
-            self._center = np.array(detector_metadata["center"], dtype=np.float32)
+            self._center = np.array(detector_metadata["center"], dtype=np.float64)
         if detector_metadata["direction"] is not None:
-            self._direction = np.array(detector_metadata["direction"], dtype=np.float32)
+            self._direction = np.array(detector_metadata["direction"], dtype=np.float64)
         if detector_metadata["two_theta"] is not None:
             self._two_theta = float(detector_metadata["two_theta"])
         if detector_metadata["eta"] is not None:
@@ -427,15 +427,16 @@ class detector(logging):
                 R = self.get_rotation_detector(two_theta, eta)
 
                 # Update detector normal direction
-                base_normal = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+                base_normal = np.array([1.0, 0.0, 0.0], dtype=np.float64)
                 self._direction = R @ base_normal
 
-                # Compute center position on sphere
+                # Compute center position on sphere (double precision, as in
+                # position_detector_absolute)
                 self._center = self._distance * np.array([
                     np.cos(two_theta),
                     np.sin(two_theta) * np.sin(eta),
                     np.sin(two_theta) * np.cos(eta)
-                ], dtype=np.float32)
+                ], dtype=np.float64)
 
                 # Apply rotation based on construction mode
                 if self._construction_mode == 'plane':
@@ -694,15 +695,17 @@ class detector(logging):
         R = self.get_rotation_detector(self._two_theta, self._eta)
 
         # Update the detector normal (start from +x after create_detector)
-        base_normal = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        base_normal = np.array([1.0, 0.0, 0.0], dtype=np.float64)
         self._direction = R @ base_normal
 
-        # Center on the 2theta/eta sphere at the requested distance
+        # Center on the 2theta/eta sphere at the requested distance. Double
+        # precision: a float32 unit vector scaled by the distance put the whole
+        # grid up to ~600 A off its nominal place at 1 m (2theta = 23 deg).
         self._center = self._distance * np.array([
             np.cos(self._two_theta),
             np.sin(self._two_theta) * np.sin(self._eta),
             np.sin(self._two_theta) * np.cos(self._eta)
-        ], dtype=np.float32)
+        ], dtype=np.float64)
 
         # Apply rotation and positioning based on construction mode
         if self._construction_mode == 'shell' and self._input_mode == 'spatial':
