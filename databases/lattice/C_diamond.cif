@@ -1,70 +1,52 @@
 #------------------------------------------------------------------------------
-#$Date: 2017-10-15 03:23:08 +0300 (Sun, 15 Oct 2017) $
-#$Revision: 202022 $
-#$URL: file:///home/coder/svn-repositories/cod/cif/2/10/14/2101499.cif $
+# Diamond, a = 3.56658 A, from COD 2101499: T. Yamanaka & S. Morimoto,
+# "Isotope effect on anharmonic thermal atomic vibration and kappa refinement
+# of 12C and 13C diamond", Acta Cryst. B52, 232-238 (1996),
+# doi:10.1107/S0108768195010810. The COD data were provided by IUCr Journals
+# and may be used within the scientific community so long as proper
+# attribution is given to that article.
+#
+# This lattice constant is that of the 13C-enriched crystal of the article:
+# its abstract gives a(A) = 3.56712(5) - 9.01(5)e-4 X + 3.65(4)e-4 X^2, with
+# X = [13C]/([12C] + [13C]), which is 3.56659 A for its 13C crystal
+# (X = 0.985) and 3.56710 A for its natural diamond (X = 0.020). For natural
+# diamond scale the cell to a = 3.5671 A (C.cif is MOSAIC's default diamond).
+#
+# Repaired in December 2026. The COD file gives the space group only by its
+# symbols, with the carbon atom at (3/8, 3/8, 3/8) in origin choice 2
+# (origin at the centre, -3m), and lists no symmetry operators. pymatgen
+# expanded that position with the origin-choice-1 operators into 32 sites,
+# which it reduced to a 4-atom fcc cell with a = 1.783 A. The conventional
+# cell is now written in P 1 with its eight atoms listed explicitly (origin
+# choice 1, the atoms at 8a); pymatgen's SpacegroupAnalyzer finds Fd-3m (227).
 #------------------------------------------------------------------------------
-#
-# This file is available in the Crystallography Open Database (COD),
-# http://www.crystallography.net/. The original data for this entry
-# were provided by IUCr Journals, http://journals.iucr.org/.
-#
-# The file may be used within the scientific community so long as
-# proper attribution is given to the journal article from which the
-# data were obtained.
-#
-data_2101499
-loop_
-_publ_author_name
-'Yamanaka, T.'
-'Morimoto, S.'
-_publ_section_title
-;
- Isotope effect on anharmonic thermal atomic vibration and \k
- refinement of ^12^C and ^3^C diamond
-;
-_journal_issue                   2
-_journal_name_full               'Acta Crystallographica Section B'
-_journal_page_first              232
-_journal_page_last               238
-_journal_paper_doi               10.1107/S0108768195010810
-_journal_volume                  52
-_journal_year                    1996
-_chemical_formula_moiety         C1
+data_2101499_repaired
+_chemical_name_common            diamond
 _chemical_formula_sum            C
-_symmetry_cell_setting           cubic
-_symmetry_space_group_name_Hall  '-F 4vw 2vw 3'
-_symmetry_space_group_name_H-M   'F d -3 m'
+_symmetry_space_group_name_H-M   'P 1'
+_symmetry_Int_Tables_number      1
+_cell_length_a                   3.56658
+_cell_length_b                   3.56658
+_cell_length_c                   3.56658
 _cell_angle_alpha                90.0
 _cell_angle_beta                 90.0
 _cell_angle_gamma                90.0
 _cell_formula_units_Z            8
-_cell_length_a                   3.56658(7)
-_cell_length_b                   3.56658(7)
-_cell_length_c                   3.56658(7)
-_cell_volume                     45.3687(15)
-_diffrn_radiation_type           synchroton
-_diffrn_radiation_wavelength     0.69715(3)
-_cod_data_source_file            oh0046.cif
-_cod_data_source_block           oh0046a
-_cod_original_cell_volume        45.381
-_cod_original_sg_symbol_H-M      'F d -3 m {origin @ centre (-3m)}'
-_cod_original_formula_sum        C1
-_cod_database_code               2101499
+loop_
+_symmetry_equiv_pos_as_xyz
+  'x, y, z'
 loop_
 _atom_site_label
+_atom_site_type_symbol
 _atom_site_fract_x
 _atom_site_fract_y
 _atom_site_fract_z
-_atom_site_U_iso_or_equiv
-C 0.375 0.375 0.375 0.01
-loop_
-_cod_related_entry_id
-_cod_related_entry_database
-_cod_related_entry_code
-1 MPOD 1000017
-2 MPOD 1000101
-3 MPOD 1000234
-4 MPOD 1000280
-5 MPOD 1000299
-6 MPOD 1000300
-7 MPOD 1000311
+_atom_site_occupancy
+C1 C 0.00 0.00 0.00 1.0
+C2 C 0.00 0.50 0.50 1.0
+C3 C 0.50 0.00 0.50 1.0
+C4 C 0.50 0.50 0.00 1.0
+C5 C 0.25 0.25 0.25 1.0
+C6 C 0.25 0.75 0.75 1.0
+C7 C 0.75 0.25 0.75 1.0
+C8 C 0.75 0.75 0.25 1.0
