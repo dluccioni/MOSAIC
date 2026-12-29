@@ -303,10 +303,8 @@ class ScanWorker(QObject):
             beam.atomic_direct_interaction(
                 sample, detector, stage,
                 scattering=True,
-                scattering_params=[None],
+                sc_kwargs=dict(use_gpu=bool(self._config.use_gpu)),
                 transmission=False,
-                transmission_params=[1.7, 1.0],
-                use_gpu=self._config.use_gpu
             )
 
     def _get_detector_data(self) -> Optional[np.ndarray]:

@@ -58,6 +58,21 @@ import importlib.resources as pkg_resources
 # -----------------------------------------------------------------------------
 # Class
 # -----------------------------------------------------------------------------
+def _centred_kernel_fft(kernel, shape, xp=np):
+    """FFT of a small odd-sized kernel centred on index 0 of a periodic grid.
+
+    ``fft2(kernel, s=shape)`` puts the kernel's centre at (rad, rad), so a
+    convolution with it shifts the map by rad pixels along both axes; here the
+    kernel is wrapped around the origin first, so the blur leaves features in
+    place. Used by the optional per-slice Gaussian blur (kernel_radius).
+    """
+    ky, kx = int(kernel.shape[0]), int(kernel.shape[1])
+    pad = xp.zeros(tuple(int(n) for n in shape), dtype=kernel.dtype)
+    pad[:ky, :kx] = kernel
+    pad = xp.roll(pad, (-(ky // 2), -(kx // 2)), axis=(0, 1))
+    return xp.fft.fft2(pad)
+
+
 class beam(logging):
     
     # -------------------------------------------------------------------------
@@ -382,9 +397,21 @@ class beam(logging):
                                beam_metadata.get("pol_direction"),
                                beam_metadata.get("pol_degree"))
 
-        e1, e2 = self.make_orthonormal_basis(self._direction)
-        self._beam_e1 = e1.astype(np.float32)
-        self._beam_e2 = e2.astype(np.float32)
+        # Transverse basis: the one stored with the beam; otherwise create_beam's
+        # (e1 = +y, e2 = +z) for a beam along +x, so that a written and restored
+        # beam keeps its grid axes (make_orthonormal_basis gives +z, -y there,
+        # which turned the restored grid by 90 deg about x until 9 Dec 2026).
+        b1, b2 = beam_metadata.get("basis_e1"), beam_metadata.get("basis_e2")
+        dvec = np.asarray(self._direction, dtype=np.float64)
+        dvec = dvec / np.linalg.norm(dvec)
+        if b1 is not None and b2 is not None:
+            e1, e2 = np.asarray(b1, dtype=np.float64), np.asarray(b2, dtype=np.float64)
+        elif np.allclose(dvec, [1.0, 0.0, 0.0], atol=1e-6):
+            e1, e2 = np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])
+        else:
+            e1, e2 = self.make_orthonormal_basis(self._direction)
+        self._beam_e1 = np.asarray(e1).astype(np.float32)
+        self._beam_e2 = np.asarray(e2).astype(np.float32)
 
         if hasattr(self, "_init_beam_grid"):
             self._init_beam_grid()
@@ -435,6 +462,11 @@ class beam(logging):
             "pol_degree"      : (None if getattr(self, "_pol_degree", None) is None
                                  else float(self._pol_degree)),
         }
+        # The grid's transverse basis, so that read_beam_metadata restores the
+        # beam with the axes it was created with.
+        if getattr(self, "_beam_e1", None) is not None and getattr(self, "_beam_e2", None) is not None:
+            beam_metadata["basis_e1"] = [float(v) for v in self._beam_e1]
+            beam_metadata["basis_e2"] = [float(v) for v in self._beam_e2]
 
         if override_directory is not None:
             metadata_filename = os.path.join(override_directory, "beam_metadata.json")
@@ -651,7 +683,8 @@ class beam(logging):
                 const double* positions,    // (atom_count, 3) in metres
                 const float* f0_params,     // (atom_count, 11)
                 const float* f0_zero,       // (atom_count,)
-                int remove_forward,         // 0 or 1
+                int remove_forward,         // 0 off, 1 per-pixel cone, 2 smooth window
+                const double* win,          // window: {h_y, h_z, sigma_y, sigma_z, Q_W^2} (m, 1/m^2)
                 const float* s_anom_real,   // (atom_count,)
                 const float* s_anom_imag,   // (atom_count,)
                 const float* initial_amp_r, // (atom_count,)
@@ -698,12 +731,21 @@ class beam(logging):
             return f0_val;
         }
 
+        static double mosaic_sinc3(double x)
+        {
+            double s;
+            if (fabs(x) < 1e-4) { s = 1.0 - x * x / 6.0; }
+            else                { s = sin(x) / x; }
+            return s * s * s;
+        }
+
         int compute_scattering_cffi(
             int atom_count,
             const double *positions,
             const float *f0_params,
             const float *f0_zero,
             int remove_forward,
+            const double *win,
             const float *s_anom_real,
             const float *s_anom_imag,
             const float *initial_amp_r,
@@ -794,7 +836,18 @@ class beam(logging):
 
                     s_re = f0_val + sanr;
                     s_im = sani;
-                    if (remove_forward && Q_val < Q_cut[p]) {
+                    if (remove_forward == 2) {
+                        /* Smooth window: remove f(0) W~(Q_perp), with Q_perp = k (dy, dz) / r
+                           for the +x beam and W the transmission grid's deposition kernel
+                           (TSC x Gaussian); win = {h_y, h_z, sigma_y, sigma_z, Q_W^2}. */
+                        const double qy = k_val * dy / r, qz = k_val * dz / r;
+                        if (qy*qy + qz*qz < win[4]) {
+                            const double w = mosaic_sinc3(0.5 * qy * win[0]) * mosaic_sinc3(0.5 * qz * win[1])
+                                           * exp(-0.5 * (win[2]*win[2]*qy*qy + win[3]*win[3]*qz*qz));
+                            s_re -= w * (f00 + sanr);
+                            s_im -= w * sani;
+                        }
+                    } else if (remove_forward && Q_val < Q_cut[p]) {
                         s_re -= (f00 + sanr);
                         s_im -= sani;
                     }
@@ -844,6 +897,7 @@ class beam(logging):
                 const float *f0_params,
                 const float *f0_zero,
                 int remove_forward,
+                const double *win,
                 const float *s_anom_real,
                 const float *s_anom_imag,
                 const float *initial_amp_r,
@@ -867,7 +921,7 @@ class beam(logging):
     @staticmethod
     def _cpu_scatter_numpy(pos_m, f0p, f0z, sanr, sani, amp_r, amp_i, cx, cy, cz, k_val,
                            remove_forward, Ny, Nz, apply_pol, pol_deg, pol_e, apply_decay,
-                           out_r, out_i, tile_bytes=256 * 1024 ** 2):
+                           out_r, out_i, tile_bytes=256 * 1024 ** 2, window=None):
         """The CPU scattering kernel in NumPy, for machines without a C compiler.
 
         Same arithmetic as compute_scattering_cffi (double precision, one
@@ -946,7 +1000,22 @@ class beam(logging):
                 f0 = f0 + a_[a0:a1, i][:, None] * np.exp(-b_[a0:a1, i][:, None] * ss)
             s_re = f0 + sanr[a0:a1, None]
             s_im = np.broadcast_to(sani[a0:a1, None], s_re.shape)
-            if remove_forward:
+            if int(remove_forward) == 2:
+                # smooth window f(0) W~(Q_perp), Q_perp = k (dy, dz) / r (see the C kernel)
+                hy, hz, sy, sz, qw2 = (float(v) for v in window)
+                qy = k_val * dy / r_safe
+                qz = k_val * dz / r_safe
+                inw = (qy * qy + qz * qz) < qw2
+
+                def _sinc3(x):
+                    xs = np.where(np.abs(x) < 1e-4, 1.0, x)
+                    v = np.where(np.abs(x) < 1e-4, 1.0 - x * x / 6.0, np.sin(xs) / xs)
+                    return v * v * v
+                w = np.where(inw, _sinc3(0.5 * qy * hy) * _sinc3(0.5 * qz * hz)
+                             * np.exp(-0.5 * (sy * sy * qy * qy + sz * sz * qz * qz)), 0.0)
+                s_re = s_re - w * (f0z[a0:a1, None] + sanr[a0:a1, None])
+                s_im = s_im - w * sani[a0:a1, None]
+            elif remove_forward:
                 cut = Q < Q_cut[None, :]
                 s_re = np.where(cut, s_re - (f0z[a0:a1, None] + sanr[a0:a1, None]), s_re)
                 s_im = np.where(cut, s_im - sani[a0:a1, None], s_im)
@@ -1064,6 +1133,261 @@ class beam(logging):
         out[inb] = (real + 1j*imag).astype(np.complex64)
         return out
     
+    def set_forward_window(self, mode="window", sigma_px=1.1, tol=1e-4):
+        """
+        How the kinematic sum removes the forward scattering that the
+        transmission engine already carries (remove_forward=True).
+
+        Args:
+            mode (str): "window" removes f(0) W~(Q_perp) for every atom-pixel
+                pair, with W the transmission grid's deposition kernel (TSC
+                times a Gaussian of sigma_px grid cells) and Q_perp the pair's
+                scattering vector across the beam; the transmission engine then
+                applies the same Gaussian to its maps, so the two terms share
+                each scattering vector without gap or overlap. "cone" keeps the
+                per-pixel cut of earlier versions (f(0) removed where Q < Q_cut).
+                A beam on which this is never called uses "window" with the
+                defaults below.
+            sigma_px (float): Gaussian width in grid cells, a positive number;
+                1.1 puts the window below 1e-3 at the grid's Nyquist frequency.
+            tol (float): W~ is evaluated only where its Gaussian envelope
+                exceeds tol; 0 < tol < 1.
+
+        The window belongs to the kinematic engine (atomic_scattering_kinematic
+        and atomic_direct_interaction). The dynamical engine always removes
+        the forward scattering with its own per-pixel cone.
+
+        Raises:
+            ValueError: An unknown mode, a sigma_px that is not a positive
+                finite number (sigma_px = 0 would leave the bare TSC window,
+                whose transform reaches Bragg scattering vectors), or a tol
+                outside (0, 1) (tol >= 1 would switch the window off).
+        """
+        mode = str(mode).lower()
+        if mode not in ("window", "cone"):
+            raise ValueError("mode must be 'window' or 'cone'")
+        sigma_px, tol = float(sigma_px), float(tol)
+        if not (np.isfinite(sigma_px) and sigma_px > 0.0):
+            raise ValueError(f"sigma_px must be a positive number of grid cells, got {sigma_px}")
+        if not (0.0 < tol < 1.0):
+            raise ValueError(f"tol must lie between 0 and 1 (exclusive), got {tol}")
+        self._fwd_window = dict(mode=mode, sigma_px=sigma_px, tol=tol)
+
+    def forward_window_params(self):
+        """(h_y, h_z, sigma_y, sigma_z, Q_W^2) of the window in metres and 1/m^2,
+        along lab y and z, from the beam (transmission) grid; None in cone mode.
+
+        The kernels evaluate W~ on the lab components (Q_y, Q_z) of Q_perp (the
+        beam runs along +x), while the grid's spacings du, dv belong to its axes
+        e1, e2. create_beam sets e1 = +y, e2 = +z, so h_y = du, h_z = dv, and
+        read_beam_metadata restores the stored basis (create_beam's for older
+        files); a grid with e1 = +-z, e2 = +-y gets the two widths swapped here.
+
+        Raises:
+            ValueError: In window mode, if the beam grid's axes do not lie
+                along lab y and z.
+        """
+        win = self._forward_window_grid()
+        if win is None:
+            return None
+        h1, h2, s1, s2, qw2 = win
+        e1 = np.asarray(self._beam_e1, dtype=np.float64)
+        e2 = np.asarray(self._beam_e2, dtype=np.float64)
+        if abs(abs(e1[1]) - 1.0) < 1e-6 and abs(abs(e2[2]) - 1.0) < 1e-6:
+            return h1, h2, s1, s2, qw2
+        if abs(abs(e1[2]) - 1.0) < 1e-6 and abs(abs(e2[1]) - 1.0) < 1e-6:
+            return h2, h1, s2, s1, qw2
+        raise ValueError(f"the forward window needs a beam grid whose axes lie along lab y and z; "
+                         f"this beam has e1 = {e1.tolist()}, e2 = {e2.tolist()}. Use "
+                         f"set_forward_window('cone') or rebuild the beam with create_beam")
+
+    def _forward_window_grid(self):
+        """(h_1, h_2, sigma_1, sigma_2, Q_W^2) of the window along the beam
+        grid's own axes e1, e2 (metres, 1/m^2); None in cone mode."""
+        cfg = getattr(self, "_fwd_window", None) or dict(mode="window", sigma_px=1.1, tol=1e-4)
+        if cfg["mode"] != "window":
+            return None
+        hy = float(self._beam_du) * 1e-10
+        hz = float(self._beam_dv) * 1e-10
+        sy, sz = cfg["sigma_px"] * hy, cfg["sigma_px"] * hz
+        qw2 = -2.0 * np.log(cfg["tol"]) / min(sy, sz) ** 2
+        if min(hy, hz) < 2.5e-10 and not getattr(self, "_fwd_window_warned", False):
+            # The window stands for the transmission grid's smoothing of the
+            # atoms; on a grid finer than the interatomic spacing it reaches
+            # Bragg scattering vectors (Q_W = 4.3/sigma), where the projection
+            # behind the transmission term no longer holds.
+            self._fwd_window_warned = True
+            warnings.warn(f"forward window on a beam grid of {min(hy, hz) * 1e10:.2f} A reaches "
+                          f"Q = {np.sqrt(qw2) * 1e-10:.2f} 1/A; it is meant for transmission grids coarser "
+                          f"than the interatomic spacing (a few A to nm)")
+        return hy, hz, sy, sz, qw2
+
+    def _window_gaussian_filter(self, maps, xp):
+        """The forward window's Gaussian, exactly, on beam-grid maps (..., NyB, NzB).
+
+        Multiplies the 2D spectrum by exp(-(sigma_1^2 q_1^2 + sigma_2^2 q_2^2)/2)
+        on the grid's own frequencies (periodic grid), so the result stays
+        centred and nothing is truncated. Axis -2 runs along e1 and axis -1
+        along e2, so the widths are taken along the grid's axes, whatever their
+        lab directions. Returns float32 maps.
+        """
+        hy, hz, sy, sz, _ = self._forward_window_grid()
+        nyb, nzb = int(maps.shape[-2]), int(maps.shape[-1])
+        qy = 2.0 * np.pi * np.fft.fftfreq(nyb, d=hy)
+        qz = 2.0 * np.pi * np.fft.fftfreq(nzb, d=hz)
+        G = np.exp(-0.5 * (sy * sy * qy[:, None] ** 2 + sz * sz * qz[None, :] ** 2))
+        G = xp.asarray(G.astype(np.float32))
+        F = xp.fft.fft2(xp.asarray(maps, dtype=xp.float32), axes=(-2, -1))
+        return xp.fft.ifft2(F * G, axes=(-2, -1)).real.astype(xp.float32)
+
+    def _fresnel_far_geometry(self, detector, s_exit_A, du_A, dv_A, NyB, NzB, lam_A):
+        """Pixel geometry for the Fresnel route, or None if a pixel is nearer than N h^2 / lambda.
+
+        Returns dict(u, v, dz) per pixel (Angstrom): coordinates across the beam
+        grid's axes and distance beyond the exit surface, plus whether the
+        detector is a planar grid aligned with the beam grid (separable).
+        """
+        pix = detector.pixel_coordinates
+        pix = pix.get() if (cp is not None and isinstance(pix, cp.ndarray)) else np.asarray(pix)
+        pix = np.asarray(pix, dtype=np.float64)
+        e1 = np.asarray(self._beam_e1, dtype=np.float64)
+        e2 = np.asarray(self._beam_e2, dtype=np.float64)
+        kh = np.asarray(self._direction, dtype=np.float64)
+        kh = kh / np.linalg.norm(kh)
+        u = e1 @ pix
+        v = e2 @ pix
+        dz = kh @ pix - float(s_exit_A)
+        h = max(float(du_A), float(dv_A))
+        z_as = max(int(NyB), int(NzB)) * h * h / float(lam_A)
+        if not (float(dz.min()) >= z_as):
+            return None
+        Ny, Nz = (int(n) for n in detector.shape)
+        U, V, D = u.reshape(Nz, Ny), v.reshape(Nz, Ny), dz.reshape(Nz, Ny)
+        tol = 1e-6 * max(float(np.abs(u).max()), float(np.abs(v).max()), 1.0)
+        sep = (float(np.abs(U - U[:1, :]).max()) < tol and float(np.abs(V - V[:, :1]).max()) < tol
+               and float(D.max() - D.min()) < 1e-6 * float(D.mean()))
+        return dict(u=U, v=V, dz=D, separable=bool(sep), z_as=z_as)
+
+    def _fresnel_exit_to_pixels(self, E_exit, geo, du_A, dv_A, NyB, NzB, lam_A, use_gpu):
+        """Fresnel integral of the exit envelope at each detector pixel (envelope convention).
+
+        E(p) = du dv z_p / (i lambda R_p^2) exp(i k (R_p - z_p))
+               sum_b E_exit(b) exp(i k r_b^2 / 2 z_p) exp(-i k r_b . r_p / z_p),
+        R_p = (z_p^2 + r_p^2)^(1/2), without the carrier exp(i k z_p), like the
+        angular-spectrum route. The pixel's own phase uses its exact distance
+        (the paraxial r_p^2 / 2 z_p misses k z theta^4 / 8, 0.3 rad at 2.3 mrad
+        and 1 m, which the coherent sum with the kinematic term would see);
+        the integral keeps the Fresnel kernel, whose next term is
+        k theta^3 r_b / 2, a few 1e-3 rad for sub-micrometre exit waves at
+        several mrad. A warning is logged when that term, at the widest pixel
+        that receives the field and the exit grid's corner (r_max, its largest
+        |r_b|), exceeds 0.1 rad. Separable detectors use two matrix products
+        for the sum over the exit grid, with the mean axial distance (the
+        separability test holds every z_p to 1e-6 of it), and the pixel
+        factor z_p exp(i k (R_p - z_p)) / (i lambda R_p^2) with each pixel's
+        own z_p (it took the mean too until this was changed, which put
+        k (z_p - z) theta^2 / 2 into a tilted detector's phase); others a
+        tiled direct sum. Phases are formed in double.
+
+        The sum over the sampled exit wave is periodic in angle, with period
+        lambda/du along u and lambda/dv along v, so beyond the grid's Nyquist
+        angle it would repeat the direct beam. Pixels whose direction lies
+        outside the exit wave's band, |u/z_p| > lambda/(2 du) or
+        |v/z_p| > lambda/(2 dv), therefore get exactly zero; until this was
+        added they received those replicas.
+
+        Returns complex64 (Nz, Ny).
+        """
+        xp_ = cp if (use_gpu and cp is not None) else np
+        k = 2.0 * np.pi / float(lam_A)
+        ub = (np.arange(int(NyB)) - self._beam_uc) * float(du_A)        # (NyB,), Angstrom
+        vb = (np.arange(int(NzB)) - self._beam_vc) * float(dv_A)        # (NzB,)
+        Eb = xp_.asarray(E_exit, dtype=xp_.complex128)                   # (NyB, NzB): axis 0 u, axis 1 v
+        U, V, D = geo["u"], geo["v"], geo["dz"]
+        Nz, Ny = U.shape
+        # Pixels beyond the exit wave's band (the sum's replicas of the beam)
+        out_band = ((np.abs(U / D) > float(lam_A) / (2.0 * float(du_A)))
+                    | (np.abs(V / D) > float(lam_A) / (2.0 * float(dv_A))))
+        if geo["separable"]:
+            z = float(D.mean())
+            up = U[0, :]                                                  # (Ny,)
+            vp = V[:, 0]                                                  # (Nz,)
+            chirp_b = np.exp(1j * np.mod(k * (ub[:, None] ** 2 + vb[None, :] ** 2) / (2 * z), 2 * np.pi))
+            Au = np.exp(-1j * np.mod(k * np.outer(up, ub) / z, 2 * np.pi))  # (Ny, NyB)
+            Av = np.exp(-1j * np.mod(k * np.outer(vp, vb) / z, 2 * np.pi))  # (Nz, NzB)
+            M = Eb * xp_.asarray(chirp_b)
+            F = xp_.asarray(Av) @ (xp_.asarray(Au) @ M).T                 # (Nz, Ny)
+            # Pixel factor with each pixel's own axial distance z_p (D): the mean
+            # would put k (z_p - z) theta^2 / 2 into the phase.
+            r2 = U ** 2 + V ** 2
+            Rp = np.sqrt(D * D + r2)
+            out_phase = np.exp(1j * np.mod(k * r2 / (D + Rp), 2 * np.pi))        # k (R_p - z_p), stable
+            pref = float(du_A) * float(dv_A) * D / (1j * float(lam_A) * Rp * Rp)
+            E = F * xp_.asarray(pref * out_phase)
+        else:
+            UB, VB = np.meshgrid(ub, vb, indexing="ij")
+            ubf, vbf = xp_.asarray(UB.ravel()), xp_.asarray(VB.ravel())
+            Ebf = Eb.ravel()
+            up, vp, zp = (xp_.asarray(a.ravel()) for a in (U, V, D))
+            E = xp_.zeros(up.shape[0], dtype=xp_.complex128)
+            tile = max(1, int(2 ** 24 // max(1, Ebf.shape[0])))
+            for p0 in range(0, int(up.shape[0]), tile):
+                p1 = min(int(up.shape[0]), p0 + tile)
+                zz = zp[p0:p1, None]
+                ph = k * ((ubf[None, :] ** 2 + vbf[None, :] ** 2) / (2 * zz)
+                          - (ubf[None, :] * up[p0:p1, None] + vbf[None, :] * vp[p0:p1, None]) / zz)
+                acc = (xp_.exp(1j * xp_.mod(ph, 2 * np.pi)) * Ebf[None, :]).sum(axis=1)
+                pz = zp[p0:p1]
+                r2 = up[p0:p1] ** 2 + vp[p0:p1] ** 2
+                Rp = xp_.sqrt(pz * pz + r2)
+                E[p0:p1] = acc * float(du_A) * float(dv_A) * pz / (1j * float(lam_A) * Rp * Rp) *                     xp_.exp(1j * xp_.mod(k * r2 / (pz + Rp), 2 * np.pi))
+            E = E.reshape(Nz, Ny)
+        n_out = int(out_band.sum())
+        if n_out:
+            E[xp_.asarray(out_band)] = 0.0
+        self._log("normal", f"[transmission] Fresnel transform to the detector pixels "
+                            f"({'separable' if geo['separable'] else 'direct'}; nearest pixel "
+                            f"{float(D.min()):.3e} A >= N h^2/lambda = {geo['z_as']:.3e} A"
+                            + (f"; {n_out} pixel(s) beyond the exit wave's band set to zero" if n_out else "")
+                            + ")")
+        if n_out < out_band.size:
+            # Next term of the Fresnel kernel, k theta^3 r_b / 2, at the widest
+            # pixel that receives the field and the exit grid's corner.
+            theta = float((np.sqrt(U ** 2 + V ** 2) / D)[~out_band].max())
+            r_max = float(np.hypot(np.abs(ub).max(), np.abs(vb).max()))
+            err = 0.5 * k * theta ** 3 * r_max
+            if err > 0.1:
+                self._log("normal", f"[transmission] warning: the Fresnel route neglects k theta^3 r_max / 2 "
+                                    f"= {err:.2g} rad at its widest pixel (theta = {theta * 1e3:.3g} mrad, "
+                                    f"exit-grid half-diagonal r_max = {r_max:.4g} A); the transmitted field "
+                                    f"is approximate there")
+        E = E.get() if (cp is not None and isinstance(E, cp.ndarray)) else E
+        return np.asarray(E, dtype=np.complex64)
+
+    @staticmethod
+    def _window_in_reach(xg, yg, zg, pos_m, k_global, qw2):
+        """Can any pair of these pixels and atoms have Q_perp below the window cut-off?
+
+        Conservative: for a pixel at r_p and atoms within rho of the origin,
+        the pair direction's transverse part is at least
+        (|r_p,perp| - rho) / (|r_p| + rho); +x beam, metres.
+        """
+        xp_ = cp if (cp is not None and isinstance(xg, cp.ndarray)) else np
+        rho = float(xp_.linalg.norm(xp_.asarray(pos_m), axis=1).max()) if int(pos_m.shape[0]) else 0.0
+        rperp = xp_.sqrt(xp_.asarray(yg) ** 2 + xp_.asarray(zg) ** 2)
+        R = xp_.sqrt(xp_.asarray(xg) ** 2 + rperp ** 2)
+        low = (rperp - rho) / (R + rho)
+        return bool(float(low.min()) * k_global < np.sqrt(qw2))
+
+    def _forward_removal_args(self, remove_forward):
+        """Kernel mode (0 off, 1 cone, 2 window) and the window array for the CPU paths."""
+        win = self.forward_window_params() if remove_forward else None
+        if not remove_forward:
+            return 0, np.zeros(5, dtype=np.float64)
+        if win is None:
+            return 1, np.zeros(5, dtype=np.float64)
+        return 2, np.ascontiguousarray(np.asarray(win, dtype=np.float64))
+
     def set_phase_tolerance(self, phi_tol_rad: float):
         """
         Set the maximum phase error used to pick the series order N.
@@ -1388,6 +1712,34 @@ class beam(logging):
             anom[i] = complex(anom_lookup.get(el_s, 0.0 + 0.0j))
         return wk, f0z, anom
 
+    @staticmethod
+    def _cone_half_angle_min(xg, yg, zg, Ny, Nz):
+        """Smallest half-angle (rad) of the per-pixel forward cone over the detector.
+
+        The cone's Q_cut is half the pixel's diagonal in Q, from the right and
+        upper neighbours (the left or lower one at the edge), the same
+        definition the kernels use; here in float64 from the chord |u - u_n|,
+        so that Q_cut / k is this half-angle. The general kernel forms Q_cut
+        from the chord in FP32 too, but the fast kernel still forms it from
+        1 - cos in FP32, which loses narrow cones (it rounds to zero below
+        about 2.4e-4 rad), so _fast_scatter declines cones narrower than
+        2.5e-3 rad on this value and leaves them to the general kernel.
+        """
+        xp = cp if (cp is not None and isinstance(xg, cp.ndarray)) else np
+        P = xp.stack([xp.asarray(v, dtype=xp.float64).reshape(int(Nz), int(Ny)) for v in (xg, yg, zg)])
+        U = P / xp.maximum(xp.sqrt((P * P).sum(axis=0)), 1e-300)[None]
+        if int(Ny) > 1:
+            Ur = xp.concatenate([U[:, :, 1:], U[:, :, -2:-1]], axis=2)
+        else:
+            Ur = U
+        if int(Nz) > 1:
+            Uu = xp.concatenate([U[:, 1:, :], U[:, -2:-1, :]], axis=1)
+        else:
+            Uu = U
+        cr2 = ((U - Ur) ** 2).sum(axis=0)
+        cu2 = ((U - Uu) ** 2).sum(axis=0)
+        return float(0.5 * xp.sqrt(cr2 + cu2).min())
+
     def _fast_scatter(self, pos_m_g, amps_host, spc, db_f0, f0_zero_lookup,
                       anom_lookup, xg, yg, zg, dfield_gpu, Ny, Nz, k_global,
                       m_beams, analyser_kind, remove_forward, polarization,
@@ -1411,6 +1763,25 @@ class beam(logging):
                                  getattr(self, "_global_use_series", True))
         if not ok:
             self._log("verbose", f"[beam] fast path declined: {why}")
+            return False
+        # The fast kernels have no forward window: in window mode they run
+        # only when no atom-pixel pair of this chunk can reach it (then the
+        # window is zero everywhere and no subtraction is needed), else the
+        # general kernel takes the chunk.
+        win = self.forward_window_params() if remove_forward else None
+        if win is not None:
+            if self._window_in_reach(xg, yg, zg, pos_m_g, float(k_global), win[4]):
+                self._log("verbose", "[beam] fast path declined: forward window within reach")
+                return False
+            remove_forward = False
+        # The per-pixel cone (remove_forward without the window) is tested here
+        # in FP32 as dotv > 1 - Q_cut^2 / (2 k^2).  Below a cone half-angle of
+        # about 2.5e-3 rad that threshold lies within a few ulps of 1, and below
+        # about 2.4e-4 rad it rounds to 1, an empty cone (found 8 Dec).  The
+        # general kernel tests Q^2 from the transverse components instead, so
+        # such detectors go there.
+        if remove_forward and self._cone_half_angle_min(xg, yg, zg, Ny, Nz) < 2.5e-3:
+            self._log("verbose", "[beam] fast path declined: forward cone below FP32 resolution")
             return False
 
         # Species codes depend only on the chunk's label array, which a scan
@@ -1765,7 +2136,8 @@ class beam(logging):
                                  ow_nf: int = 1,
                                  ow_kossel: bool = False,
                                  lattice_pre: bool = False,
-                                 pixel_phasor: bool = False):
+                                 pixel_phasor: bool = False,
+                                 forward_window: bool = False):
         """
         Build and cache the FP32-only kinematic interaction CUDA kernel.
 
@@ -1790,6 +2162,13 @@ class beam(logging):
                 from an fp32 R0 (the absolute pixel phase is then off by up
                 to k ulp(R0), random at metre distances) with the old
                 argument list.
+            forward_window (bool): Compile the smooth forward window
+                (set_forward_window) into the remove_forward branch of the
+                single-beam kernel, when the beam is in window mode. Only the
+                kinematic entry point (interact_beam_gpu, with remove_forward)
+                asks for it; the dynamical engine never does, so its kernels
+                remove the forward scattering with the per-pixel cone. The
+                window parameters are evaluated only when it is asked for.
 
         Returns:
             cupy.RawKernel: Compiled interaction kernel.
@@ -1853,12 +2232,24 @@ class beam(logging):
         if not pol_explicit:
             pol_deg, pol_ex, pol_ey, pol_ez = 0.0, 0.0, 0.0, 0.0
 
-        # Cache by (N, mode, M, tuning, polarization)
+        # Smooth forward window (set_forward_window): compiled in only when the
+        # kinematic entry point asks for it (forward_window), and only into the
+        # single-beam kernel; the dynamical engine's kernels, single- and
+        # multi-beam, keep the per-pixel cone.
+        win = (self.forward_window_params()
+               if (forward_window and hasattr(self, "_beam_du")) else None)
+        fwd_win = int(win is not None and M_compile == 1 and not ow)
+        if win is not None and not fwd_win:
+            warnings.warn("set_forward_window('window') applies to the single-beam kinematic kernel; "
+                          "this multi-beam / outgoing-wave kernel keeps its own forward handling")
+        w_hy, w_hz, w_sy, w_sz, w_qw2 = (float(np.float32(v)) for v in (win if fwd_win else (0, 0, 0, 0, 0)))
+        # Cache by (N, mode, M, tuning, polarization, window)
         if not hasattr(self, "_interaction_kernel_cache"):
             self._interaction_kernel_cache = {}
         key = ("v4_polvec", N, global_use_series, M_compile,
                chunk_size, unroll, maxreg, n_pro, pro_mode, stage_c,
-               pol_explicit, pol_deg, pol_ex, pol_ey, pol_ez, ow, ow_nf_c, ow_k_c, lat_pre, pix_phz)
+               pol_explicit, pol_deg, pol_ex, pol_ey, pol_ez, ow, ow_nf_c, ow_k_c, lat_pre, pix_phz,
+               fwd_win, w_hy, w_hz, w_sy, w_sz, w_qw2)
         if key in self._interaction_kernel_cache:
             return self._interaction_kernel_cache[key]
 
@@ -2070,6 +2461,28 @@ class beam(logging):
             }
             return f0;
         }
+
+        // Smooth forward window (set_forward_window): W~(Q_perp) of the
+        // transmission grid's deposition kernel, TSC x Gaussian, compiled in
+        // with FWD_WINDOW=1 as WIN_HY, WIN_HZ (grid steps, m), WIN_SY, WIN_SZ
+        // (Gaussian widths, m) and WIN_QW2 (cut-off, 1/m^2).
+        #ifndef FWD_WINDOW
+        #define FWD_WINDOW 0
+        #endif
+        #if FWD_WINDOW
+        __device__ __forceinline__ float mosaic_sinc3f(float x)
+        {
+            const float s = (fabsf(x) < 1.0e-3f) ? (1.0f - x * x * (1.0f / 6.0f)) : (sinf(x) / x);
+            return s * s * s;
+        }
+        __device__ __forceinline__ float fwd_window_w(float wq_y, float wq_z)
+        {
+            const float qp2 = fmaf(wq_y, wq_y, wq_z * wq_z);
+            if (!(qp2 < WIN_QW2)) return 0.0f;
+            return mosaic_sinc3f(0.5f * wq_y * WIN_HY) * mosaic_sinc3f(0.5f * wq_z * WIN_HZ)
+                 * __expf(-0.5f * (WIN_SY * WIN_SY * wq_y * wq_y + WIN_SZ * WIN_SZ * wq_z * wq_z));
+        }
+        #endif
 
         // Series for sqrt(1+t) - 1 to N terms.  The repeated-power form is
         // deliberate: C1 = 1/2, so 0.5f*t is exact and the remaining terms
@@ -2286,7 +2699,11 @@ class beam(logging):
                 sincos_k_times_reduced(k_global, R0, sb, cb);
 #endif
 
-                // Q_cut from local pixel size
+                // Q_cut from local pixel size.  The Q between the pixel's and a
+                // neighbour's direction is k |u - u_n| (= 2k sin(angle/2)).  The
+                // form k sqrt(2 (1 - cos)) is the same quantity but loses it to
+                // cancellation in FP32: below about 2.4e-4 rad between pixels,
+                // 1 - cos rounds to zero and the cone was empty (found 8 Dec).
                 {
                     int n_right = (ix + 1 < Ny) ? (pidx + 1) : ((ix > 0) ? (pidx - 1) : pidx);
                     int n_up    = (iy + 1 < Nz) ? (pidx + Ny) : ((iy > 0) ? (pidx - Ny) : pidx);
@@ -2298,9 +2715,8 @@ class beam(logging):
                     float Rr = sqrtf(rx*rx + ry*ry + rz*rz);
                     float urx = 0.0f, ury = 0.0f, urz = 0.0f;
                     if (Rr > 0.0f) { float invRr = 1.0f / Rr; urx = rx*invRr; ury = ry*invRr; urz = rz*invRr; }
-                    float cos_dx = ux*urx + uy*ury + uz*urz;
-                    cos_dx = fminf(1.0f, fmaxf(-1.0f, cos_dx));
-                    float Qx = k_global * __fsqrt_rn(fmaxf(0.0f, 2.0f * (1.0f - cos_dx)));
+                    float dxr = ux - urx, dyr = uy - ury, dzr = uz - urz;
+                    float Qx = k_global * __fsqrt_rn(dxr*dxr + dyr*dyr + dzr*dzr);
 
                     // neighbor +y/-y
                     float ux2 = x_coords[n_up];
@@ -2309,9 +2725,8 @@ class beam(logging):
                     float Ru = sqrtf(ux2*ux2 + uy2*uy2 + uz2*uz2);
                     float vux = 0.0f, vuy = 0.0f, vuz = 0.0f;
                     if (Ru > 0.0f) { float invRu = 1.0f / Ru; vux = ux2*invRu; vuy = uy2*invRu; vuz = uz2*invRu; }
-                    float cos_dy = ux*vux + uy*vuy + uz*vuz;
-                    cos_dy = fminf(1.0f, fmaxf(-1.0f, cos_dy));
-                    float Qy = k_global * __fsqrt_rn(fmaxf(0.0f, 2.0f * (1.0f - cos_dy)));
+                    float dxu = ux - vux, dyu = uy - vuy, dzu = uz - vuz;
+                    float Qy = k_global * __fsqrt_rn(dxu*dxu + dyu*dyu + dzu*dzu);
 
                     // diagonal half-width in Q (approximate pixel "radius" in Q-space)
                     float Qhx = 0.5f * Qx;
@@ -2571,10 +2986,26 @@ class beam(logging):
                     float f0c = get_f0_from_params(Q_c, f0_params);
                     stot_c.x = f0c + scattering_anom[0].x;
                     stot_c.y = scattering_anom[0].y;
-                    if (remove_forward && (Q_c < Q_cut)) {
-                        stot_c.x -= (f0_zero[0] + scattering_anom[0].x);
-                        stot_c.y -= scattering_anom[0].y;
+#if FWD_WINDOW
+                    if (remove_forward) {
+                        // window at the chunk origin's direction: W~ varies by
+                        // k |d| / R0 across the chunk, far below its 1/h scale
+                        const float w_c = fwd_window_w(k_global * upy, k_global * upz);
+                        stot_c.x -= w_c * (f0_zero[0] + scattering_anom[0].x);
+                        stot_c.y -= w_c * scattering_anom[0].y;
                     }
+#else
+                    // Cone test on Q^2 from the transverse components of the
+                    // chunk-origin direction (see the per-pair path).
+                    if (remove_forward) {
+                        const float omc = 1.0f - upx;
+                        const float qc2 = k_global * k_global * fmaf(omc, omc, fmaf(upy, upy, upz * upz));
+                        if (qc2 < Q_cut * Q_cut) {
+                            stot_c.x -= (f0_zero[0] + scattering_anom[0].x);
+                            stot_c.y -= scattering_anom[0].y;
+                        }
+                    }
+#endif
                     if (apply_polarization) {
                         // P = (1-p)(1+cos^2 2th)/2 + p(1-(e.r)^2), at the chunk
                         // origin.  1-(e.r)^2 is formed as |e x r|^2: the
@@ -2782,10 +3213,28 @@ class beam(logging):
                         s_tot.x = f0v + s_anm[j].x;
                         s_tot.y = s_anm[j].y;
 
-                        if (remove_forward && (Q_val < Q_cut)) {
-                            s_tot.x -= (s_f0z[j] + s_anm[j].x);
-                            s_tot.y -= (s_anm[j].y);
+#if FWD_WINDOW
+                        if (remove_forward) {
+                            const float w_p = fwd_window_w(k_global * dy * inv_r, k_global * dz * inv_r);
+                            s_tot.x -= w_p * (s_f0z[j] + s_anm[j].x);
+                            s_tot.y -= w_p * s_anm[j].y;
                         }
+#else
+                        // Cone test on Q^2 = k^2 (sin^2 + (1 - cos)^2) from the
+                        // transverse components: Q_val's 2 (1 - dotv) rounds to
+                        // zero in FP32 below about 2.4e-4 rad, which would put
+                        // every near-forward pair inside the cone.  Q_val itself
+                        // (for f0) is unchanged.
+                        if (remove_forward) {
+                            const float omc = 1.0f - dotv;
+                            const float qc2 = k_global * k_global
+                                            * fmaf(omc, omc, (dy * dy + dz * dz) * inv_r * inv_r);
+                            if (qc2 < Q_cut * Q_cut) {
+                                s_tot.x -= (s_f0z[j] + s_anm[j].x);
+                                s_tot.y -= (s_anm[j].y);
+                            }
+                        }
+#endif
 
                         float2 amp = s_amp_M[j];
                         real_part = amp.x * s_tot.x - amp.y * s_tot.y;
@@ -3006,6 +3455,12 @@ class beam(logging):
                 f'-DPOL_EX={pol_ex:.9e}f',
                 f'-DPOL_EY={pol_ey:.9e}f',
                 f'-DPOL_EZ={pol_ez:.9e}f',
+                f'-DFWD_WINDOW={fwd_win}',
+                f'-DWIN_HY={w_hy:.9e}f',
+                f'-DWIN_HZ={w_hz:.9e}f',
+                f'-DWIN_SY={w_sy:.9e}f',
+                f'-DWIN_SZ={w_sz:.9e}f',
+                f'-DWIN_QW2={w_qw2:.9e}f',
             *((f'-maxrregcount={int(maxreg)}',) if maxreg else ())
         )
         kern = kernel_module.get_function('interaction_kernal')
@@ -3800,7 +4255,7 @@ class beam(logging):
                 y, x = np.ogrid[-rad:rad + 1, -rad:rad + 1]
                 kern = np.exp(-(x * x + y * y) / (2.0 * sig * sig)).astype(np.float32)
                 kern /= max(kern.sum(), 1e-20)
-                Fk = cp.fft.fft2(cp.asarray(kern), s=(NyB, NzB))
+                Fk = _centred_kernel_fft(cp.asarray(kern), (NyB, NzB), cp)
                 maps = cp.fft.ifft2(cp.fft.fft2(maps, axes=(1, 2)) * Fk[None],
                                     axes=(1, 2)).astype(cp.complex64)
             maps_h = cp.asnumpy(maps.astype(cp.complex64))
@@ -10450,7 +10905,9 @@ void fluor_depth_sum(const int nd, const int nb,
             padding_mode (str): "edge" or "constant".
             absorption_multiplier (float): Scale absorption (1.0 = physical).
             apply_polarization (bool): Apply per-pixel polarization factor.
-            remove_forward (bool): Remove forward scattering at the kernel.
+            remove_forward (bool): Remove forward scattering at the kernel,
+                with the per-pixel cone of each kernel; the forward window of
+                set_forward_window belongs to the kinematic engine only.
             spherical_decay (bool): Apply 1/R decay.
             apply_propagation (bool): If True, apply per-beam ASP propagation
                 step in the Lie-Trotter split-step (Eq. 11).  If False, the
@@ -12662,12 +13119,13 @@ void fluor_depth_sum(const int nd, const int nb,
 
         if complied_code is None:
             # No C compiler on this machine: the same arithmetic in NumPy.
+            fwd_mode, win_np = self._forward_removal_args(remove_forward_component)
             out_r, out_i = beam._cpu_scatter_numpy(
                 positions_chunk_m, f0_params_np, f0_zero_np, s_anom_r, s_anom_i,
                 amp_r, amp_i, coords_x_m, coords_y_m, coords_z_m, float(k_val),
-                bool(remove_forward_component), Ny, Nz, bool(apply_polarization),
+                int(fwd_mode), Ny, Nz, bool(apply_polarization),
                 float(pol_deg), (float(pol_ex), float(pol_ey), float(pol_ez)),
-                bool(apply_spherical_decay), out_r, out_i)
+                bool(apply_spherical_decay), out_r, out_i, window=win_np)
             return (out_r + 1j*out_i).reshape((Nz, Ny)).astype(np.complex64)
 
         positions_ptr = ffi_obj.cast("const double *", positions_chunk_m.ctypes.data)
@@ -12683,12 +13141,15 @@ void fluor_depth_sum(const int nd, const int nb,
         out_r_ptr     = ffi_obj.cast("float *", out_r.ctypes.data)
         out_i_ptr     = ffi_obj.cast("float *", out_i.ctypes.data)
 
+        fwd_mode, win_np = self._forward_removal_args(remove_forward_component)
+        win_ptr = ffi_obj.cast("const double *", win_np.ctypes.data)
         status = complied_code.compute_scattering_cffi(
             atom_count,
             positions_ptr,
             f0_params_ptr,
             f0_zero_ptr,
-            int(remove_forward_component),
+            int(fwd_mode),
+            win_ptr,
             s_anom_r_ptr,
             s_anom_i_ptr,
             amp_r_ptr,
@@ -13046,7 +13507,8 @@ void fluor_depth_sum(const int nd, const int nb,
         spherical_decay: bool = True,
         analyser_mode: str | int = "off",
         analyser_acceptance_angle_rad: float = 0.0,
-        analyser_darwin_halfwidth_rad: float = 0.0
+        analyser_darwin_halfwidth_rad: float = 0.0,
+        nominal_phase: bool = False
     ):
         """
         Kinematic scattering on the GPU(s) with an optional analyser. Chunks are
@@ -13058,6 +13520,10 @@ void fluor_depth_sum(const int nd, const int nb,
         sub-chunk size after its device memory is freed (RuntimeWarning;
         counted in self.gpu_worker_retries); a second failure raises
         RuntimeError rather than returning the other workers' partial sum.
+        With nominal_phase the GPU field is multiplied by
+        _nominal_phase_factor once the workers are done; the CPU fallback,
+        whose field is already referred to the nominal pixel positions, is
+        returned unchanged.
         """
         _analyser_off = (
             analyser_mode is None
@@ -13119,7 +13585,8 @@ void fluor_depth_sum(const int nd, const int nb,
         interaction_kernel = self.build_interaction_kernel(
             series_terms=self._series_terms,
             force_mode=("series" if self._global_use_series else "exact"),
-            pixel_phasor=True
+            pixel_phasor=True,
+            forward_window=bool(remove_forward)
         )
 
         db_f0   = self.parse_f0_db_all('f0_WaasKirf.dat')
@@ -13478,8 +13945,40 @@ void fluor_depth_sum(const int nd, const int nb,
                 final_result += pr
         cp.get_default_memory_pool().free_all_blocks()
 
+        if nominal_phase:
+            # Only here, after the GPU workers: the CPU fallbacks above return
+            # a field that is already at the nominal positions.
+            final_result = (final_result.astype(np.complex128)
+                            * self._nominal_phase_factor(measurement_positions, Ny, Nz)).astype(np.complex64)
         return final_result
     
+    def _nominal_phase_factor(self, measurement_positions, Ny, Nz):
+        """Per-pixel factor exp(i (k |p| - k32 |p32|)), shape (Nz, Ny), complex128.
+
+        ``interact_beam_gpu`` uploads the pixel coordinates as float32 metres
+        and the kernels use the float32 wavenumber k32; ``pixel_phasor``
+        evaluates exp(i k32 |p32|) in double from those values. A GPU field is
+        therefore exact for the rounded pixel p32 and wavenumber k32. This
+        factor refers it to the nominal pixel p (double) and k = 2 pi/lambda.
+        The atom-dependent remainder, k |p - p32| |x_j| / R0 plus
+        (k - k32) |x_j|, is of order 1e-7 k |x_j|: a few 1e-3 rad across a
+        micrometre-sized sample.
+        """
+        P = measurement_positions
+        if cp is not None and isinstance(P, cp.ndarray):
+            P = P.get()
+        P = np.asarray(P)
+        p64 = P.astype(np.float64) / 1e10
+        # The same expression interact_beam_gpu uploads.
+        p32 = np.stack([(P[i, :].astype(np.float32) / 1e10).astype(np.float64) for i in range(3)])
+        r64 = np.sqrt(np.sum(p64 * p64, axis=0))
+        r32 = np.sqrt(np.sum(p32 * p32, axis=0))
+        dr = np.sum((p64 - p32) * (p64 + p32), axis=0) / np.maximum(r64 + r32, 1e-300)   # r64 - r32, stably
+        k64 = 2.0 * np.pi / float(self._wavelength)
+        k32 = float(np.float32(abs(self._kx_scalar)))
+        ph = k64 * dr + (k64 - k32) * r32
+        return np.exp(1j * np.mod(ph, 2.0 * np.pi)).reshape(Nz, Ny)
+
     def atomic_scattering_kinematic(
         self,
         sample,
@@ -13495,7 +13994,8 @@ void fluor_depth_sum(const int nd, const int nb,
         spherical_decay: bool = False,
         analyser_mode: str | int = "off",
         analyser_acceptance_angle_rad: float = 0.0,
-        analyser_darwin_halfwidth_rad: float = 0.0
+        analyser_darwin_halfwidth_rad: float = 0.0,
+        nominal_phase: bool = False
     ):
         """
         Single-bounce kinematic scattering on the detector, on GPU or CPU.
@@ -13507,7 +14007,14 @@ void fluor_depth_sum(const int nd, const int nb,
             stage: rotation (3x3) and translation (3,).
             offset: Subtracted from the final field if given.
             use_gpu: Use the GPU path when CuPy is available.
-            remove_forward: Subtract f0(0) from f0(Q) to drop the forward term.
+            remove_forward: Remove the forward scattering that the transmission
+                term carries: f(0) W~(Q_perp) in window mode (the default; see
+                set_forward_window), or f(0) inside each pixel's cone in cone
+                mode, with f(0) including f' and f''. The window removes a band
+                Q_perp <~ 1/h (h the beam-grid spacing) that only the
+                transmission term puts back, so in window mode a call outside
+                atomic_direct_interaction's combined mode logs a warning (the
+                result is unchanged).
             use_depth_ein: Use cached per-atom depth-dependent Ein.
             ein_cache_dir: Directory for Ein cache files.
             recompute_cache: Recompute the Ein cache even if present.
@@ -13517,6 +14024,19 @@ void fluor_depth_sum(const int nd, const int nb,
                 ignored with a warning on the CPU path.
             analyser_acceptance_angle_rad: Top-hat acceptance angle in radians.
             analyser_darwin_halfwidth_rad: Darwin half-width in radians.
+            nominal_phase: Refer the absolute phase of a GPU field to the
+                nominal pixel positions and wavenumber (see
+                ``_nominal_phase_factor``). The GPU kernels take both in single
+                precision, so their field is exact for the rounded values: the
+                intensity is unchanged, but each pixel's absolute phase is off by
+                up to about 1.2e-7 k R0, from the float32 rounding of k and of
+                the pixel coordinates (measured at 17 keV and 1 m: about
+                10^3 rad, up to 2.8e3 rad). Set this when the field is added to one
+                evaluated at the nominal positions, as
+                ``atomic_direct_interaction`` does. The factor is applied only
+                when the GPU kernels ran: the CPU path, also when
+                interact_beam_gpu falls back to it for lack of a usable device,
+                works in double and needs no correction.
 
         Returns:
             Complex field of shape (Nz, Ny), i.e. (shape[1], shape[0]), with
@@ -13524,6 +14044,18 @@ void fluor_depth_sum(const int nd, const int nb,
         """
         measurement_positions = detector.pixel_coordinates  # (3, Ny*Nz) in Angstrom
         Ny, Nz = detector.shape
+
+        if remove_forward and not getattr(self, "_with_transmission_term", False):
+            win = self.forward_window_params()
+            if win is not None:
+                # Without the transmission term the window's band is missing.
+                q_w = float(np.sqrt(win[4]))
+                self._log("normal", f"[beam] warning: remove_forward=True without the transmission term: "
+                                    f"the forward window removes f(0) W~(Q_perp) for Q_perp up to "
+                                    f"{q_w * 1e-10:.3g} 1/A (about {q_w * float(self._wavelength) / (2 * np.pi) * 1e3:.3g} mrad), "
+                                    f"a band the transmission engine carries; without it (atomic_direct_interaction "
+                                    f"with transmission=True) that part of the forward scattering is missing "
+                                    f"from this field")
 
         if use_gpu and (cp is not None):
             final_field = self.interact_beam_gpu(
@@ -13539,7 +14071,8 @@ void fluor_depth_sum(const int nd, const int nb,
                 spherical_decay=spherical_decay,
                 analyser_mode=analyser_mode,
                 analyser_acceptance_angle_rad=analyser_acceptance_angle_rad,
-                analyser_darwin_halfwidth_rad=analyser_darwin_halfwidth_rad
+                analyser_darwin_halfwidth_rad=analyser_darwin_halfwidth_rad,
+                nominal_phase=nominal_phase
             )
         else:
             if cp is None and use_gpu:
@@ -13725,7 +14258,7 @@ void fluor_depth_sum(const int nd, const int nb,
             y, x = np.ogrid[-rad:rad+1, -rad:rad+1]
             k = np.exp(-(x*x + y*y) / (2.0 * sig * sig)).astype(np.float32)
             k /= max(k.sum(), 1e-20)
-            Fk = np.fft.fft2(k, s=delta_int[0].shape)
+            Fk = _centred_kernel_fft(k, delta_int[0].shape, np)
             for i in range(len(delta_int)):
                 d = np.fft.ifft2(np.fft.fft2(delta_int[i]) * Fk).real.astype(np.float32)
                 b = np.fft.ifft2(np.fft.fft2(beta_int[i])  * Fk).real.astype(np.float32)
@@ -14027,7 +14560,7 @@ void fluor_depth_sum(const int nd, const int nb,
             xg = cp.arange(-rad, rad + 1, dtype=cp.float32)[None, :]
             kg = cp.exp(-(xg * xg + yg * yg) / (2.0 * sig * sig))
             kg /= cp.sum(kg)
-            Fk = cp.fft.fft2(kg, delta_int[0].shape)
+            Fk = _centred_kernel_fft(kg, delta_int[0].shape, cp)
             for i in range(len(delta_int)):
                 d_g = cp.asarray(delta_int[i])
                 b_g = cp.asarray(beta_int[i])
@@ -14347,7 +14880,7 @@ void fluor_depth_sum(const int nd, const int nb,
             y, x = np.ogrid[-rad:rad+1, -rad:rad+1]
             k = np.exp(-(x*x + y*y) / (2.0*sig*sig)).astype(np.float32)
             k /= k.sum()
-            Fk = np.fft.fft2(k, s=phi.shape)
+            Fk = _centred_kernel_fft(k, phi.shape, np)
             phi = np.fft.ifft2(np.fft.fft2(phi) * Fk).real.astype(np.float32)
             tau = np.fft.ifft2(np.fft.fft2(tau) * Fk).real.astype(np.float32)
             tau = np.maximum(tau, np.float32(0.0))  # keep no-gain after blur
@@ -14392,6 +14925,7 @@ void fluor_depth_sum(const int nd, const int nb,
         def worker(dev_id, chunks, out_idx):
             cp.cuda.Device(dev_id).use()
             Rg = cp.asarray(R_pin); Tg = cp.asarray(T_pin)
+            batch = int(max(32768, hardware.slice_atom_batch(dev_id) * 220 // 600))
 
             sum_real_g = cp.zeros((NyB, NzB), dtype=cp.float32)
             sum_imag_g = cp.zeros((NyB, NzB), dtype=cp.float32)
@@ -14426,67 +14960,74 @@ void fluor_depth_sum(const int nd, const int nb,
                         f1[m] = float(cplx.real)
                         f2[m] = float(cplx.imag)
 
-                fr_g = cp.asarray(f0z + f1, dtype=cp.float32)  # real forward part
-                fi_g = cp.asarray(f2,         dtype=cp.float32)  # imag forward part
+                # Batches bound the device footprint (about 600 B per atom here:
+                # projections, TSC weights and the 9-neighbour index/weight lists),
+                # as in the slice path. A chunk within one batch is processed exactly
+                # as before; larger chunks (e.g. 5e7-atom disk chunks) no longer
+                # need the whole chunk's lists on the device at once.
+                fr_h = f0z + f1
+                for b0 in range(0, nA, batch):
+                    b1 = min(b0 + batch, nA)
+                    fr_g = cp.asarray(fr_h[b0:b1], dtype=cp.float32)  # real forward part
+                    fi_g = cp.asarray(f2[b0:b1],   dtype=cp.float32)  # imag forward part
 
-                posg = cp.asarray(pos, dtype=cp.float32)
-                posg = posg @ Rg.T; posg += Tg
+                    posg = cp.asarray(pos[b0:b1], dtype=cp.float32)
+                    posg = posg @ Rg.T; posg += Tg
 
-                e1g = cp.asarray(self._beam_e1)
-                e2g = cp.asarray(self._beam_e2)
-                au = posg[:, 0]*e1g[0] + posg[:, 1]*e1g[1] + posg[:, 2]*e1g[2]
-                av = posg[:, 0]*e2g[0] + posg[:, 1]*e2g[1] + posg[:, 2]*e2g[2]
+                    e1g = cp.asarray(self._beam_e1)
+                    e2g = cp.asarray(self._beam_e2)
+                    au = posg[:, 0]*e1g[0] + posg[:, 1]*e1g[1] + posg[:, 2]*e1g[2]
+                    av = posg[:, 0]*e2g[0] + posg[:, 1]*e2g[1] + posg[:, 2]*e2g[2]
 
-                iu = au/du + self._beam_uc
-                iv = av/dv + self._beam_vc
+                    iu = au/du + self._beam_uc
+                    iv = av/dv + self._beam_vc
 
-                inb = (iu >= 0.0) & (iu <= (NyB - 1)) & (iv >= 0.0) & (iv <= (NzB - 1))
-                if not bool(cp.any(inb)):
-                    cp.get_default_memory_pool().free_all_blocks()
-                    continue
+                    inb = (iu >= 0.0) & (iu <= (NyB - 1)) & (iv >= 0.0) & (iv <= (NzB - 1))
+                    if not bool(cp.any(inb)):
+                        continue
 
-                iu = iu[inb]; iv = iv[inb]
-                fr = fr_g[inb]; fi = fi_g[inb]
+                    iu = iu[inb]; iv = iv[inb]
+                    fr = fr_g[inb]; fi = fi_g[inb]
 
-                ic = cp.floor(iu + 0.5).astype(cp.int64)
-                jc = cp.floor(iv + 0.5).astype(cp.int64)
+                    ic = cp.floor(iu + 0.5).astype(cp.int64)
+                    jc = cp.floor(iv + 0.5).astype(cp.int64)
 
-                du_m1 = cp.abs(iu - (ic - 1)); du_0 = cp.abs(iu - ic); du_p1 = cp.abs(iu - (ic + 1))
-                dv_m1 = cp.abs(iv - (jc - 1)); dv_0 = cp.abs(iv - jc); dv_p1 = cp.abs(iv - (jc + 1))
+                    du_m1 = cp.abs(iu - (ic - 1)); du_0 = cp.abs(iu - ic); du_p1 = cp.abs(iu - (ic + 1))
+                    dv_m1 = cp.abs(iv - (jc - 1)); dv_0 = cp.abs(iv - jc); dv_p1 = cp.abs(iv - (jc + 1))
 
-                wu_m1, wu_0, wu_p1 = _tsc_w(du_m1), _tsc_w(du_0), _tsc_w(du_p1)
-                wv_m1, wv_0, wv_p1 = _tsc_w(dv_m1), _tsc_w(dv_0), _tsc_w(dv_p1)
+                    wu_m1, wu_0, wu_p1 = _tsc_w(du_m1), _tsc_w(du_0), _tsc_w(du_p1)
+                    wv_m1, wv_0, wv_p1 = _tsc_w(dv_m1), _tsc_w(dv_0), _tsc_w(dv_p1)
 
-                idxR = []; wR = []
-                idxI = []; wI = []
+                    idxR = []; wR = []
+                    idxI = []; wI = []
 
-                def _push(ii, jj, fac, val):
-                    mask = (ii >= 0) & (ii < NyB) & (jj >= 0) & (jj < NzB) & (fac > 0.0)
-                    if not bool(cp.any(mask)):
-                        return None
-                    rows = ii[mask]; cols = jj[mask]
-                    idx  = (rows * NzB + cols).astype(cp.int64)
-                    w    = (val[mask] * fac[mask]).astype(cp.float32)
-                    return idx, w
+                    def _push(ii, jj, fac, val):
+                        mask = (ii >= 0) & (ii < NyB) & (jj >= 0) & (jj < NzB) & (fac > 0.0)
+                        if not bool(cp.any(mask)):
+                            return None
+                        rows = ii[mask]; cols = jj[mask]
+                        idx  = (rows * NzB + cols).astype(cp.int64)
+                        w    = (val[mask] * fac[mask]).astype(cp.float32)
+                        return idx, w
 
-                for dx, wx in [(-1, wu_m1), (0, wu_0), (1, wu_p1)]:
-                    ii = ic + dx
-                    for dy, wy in [(-1, wv_m1), (0, wv_0), (1, wv_p1)]:
-                        jj = jc + dy
-                        fac = wx * wy
-                        r = _push(ii, jj, fac, fr)
-                        if r is not None:
-                            idxR.append(r[0]); wR.append(r[1])
-                        r = _push(ii, jj, fac, fi)
-                        if r is not None:
-                            idxI.append(r[0]); wI.append(r[1])
+                    for dx, wx in [(-1, wu_m1), (0, wu_0), (1, wu_p1)]:
+                        ii = ic + dx
+                        for dy, wy in [(-1, wv_m1), (0, wv_0), (1, wv_p1)]:
+                            jj = jc + dy
+                            fac = wx * wy
+                            r = _push(ii, jj, fac, fr)
+                            if r is not None:
+                                idxR.append(r[0]); wR.append(r[1])
+                            r = _push(ii, jj, fac, fi)
+                            if r is not None:
+                                idxI.append(r[0]); wI.append(r[1])
 
-                if idxR:
-                    idxR = cp.concatenate(idxR); wR = cp.concatenate(wR)
-                    idxI = cp.concatenate(idxI); wI = cp.concatenate(wI)
-                    bins = NyB * NzB
-                    sum_real_g += self._safe_bincount_gpu(idxR, wR, bins, dtype=cp.float32).reshape(NyB, NzB)
-                    sum_imag_g += self._safe_bincount_gpu(idxI, wI, bins, dtype=cp.float32).reshape(NyB, NzB)
+                    if idxR:
+                        idxR = cp.concatenate(idxR); wR = cp.concatenate(wR)
+                        idxI = cp.concatenate(idxI); wI = cp.concatenate(wI)
+                        bins = NyB * NzB
+                        sum_real_g += self._safe_bincount_gpu(idxR, wR, bins, dtype=cp.float32).reshape(NyB, NzB)
+                        sum_imag_g += self._safe_bincount_gpu(idxI, wI, bins, dtype=cp.float32).reshape(NyB, NzB)
 
                 cp.get_default_memory_pool().free_all_blocks()
 
@@ -14507,7 +15048,7 @@ void fluor_depth_sum(const int nd, const int nb,
                 xg = cp.arange(-rad, rad + 1, dtype=cp.float32)[None, :]
                 kg = cp.exp(-(xg * xg + yg * yg) / (2.0 * sig * sig))
                 kg /= cp.sum(kg)
-                Fk = cp.fft.fft2(kg, phi_g.shape)
+                Fk = _centred_kernel_fft(kg, phi_g.shape, cp)
                 phi_g = cp.fft.ifft2(cp.fft.fft2(phi_g) * Fk).real.astype(cp.float32)
                 tau_g = cp.fft.ifft2(cp.fft.fft2(tau_g) * Fk).real.astype(cp.float32)
                 tau_g = cp.maximum(tau_g, cp.float32(0.0))
@@ -14534,15 +15075,29 @@ void fluor_depth_sum(const int nd, const int nb,
                             use_gpu=True, kernel_radius=0,
                             padding_mode="edge", pad_constant=0.0,
                             n_slices=None, target_phase_step=0.1,
-                            pad_factor=2, absorption_multiplier=1.0):
+                            pad_factor=2, absorption_multiplier=1.0,
+                            multislice=False, forward_window=False):
         """
-        Compute projection-only multislice transmission.
+        Compute the transmitted field, by projection (default) or true multislice.
 
-        Updates the beam field on the beam grid using a pure projection model:
-        E <- E * A_k(u,v) for k = 0..n_slices-1, where A_k = exp(-tau_k + i*phi_k).
-        No angular-spectrum propagation between slices. After exit surface, E_exit(u,v)
-        is bilinearly resampled to detector pixels, with an optional free-space hop
-        if the detector plane is offset from the exit plane.
+        Projection: E <- E * A_k(u,v) for k = 0..n_slices-1, where
+        A_k = exp(-tau_k + i*phi_k), with no propagation between slices.
+        Multislice (multislice=True): symmetric splitting, the field is
+        propagated by the angular spectrum over half a slice, multiplied by
+        A_k at the slice centre, and so on, ending half a slice later at the
+        exit surface; the slice count is the larger of the linear-regime count
+        and thickness / (h^2 / lambda), h the beam-grid spacing, so no slice is
+        thicker than the depth over which one grid cell stays resolved.
+        Without the drifts the two are identical. After the exit surface,
+        E_exit(u,v) is bilinearly resampled to detector pixels, with an
+        optional free-space hop if the detector plane is offset from the exit
+        plane. Distant detectors take the Fresnel route instead: when every
+        pixel lies at least N h^2 / lambda beyond the exit surface (N the
+        larger beam-grid dimension, h the larger spacing), the Fresnel
+        integral of E_exit is evaluated directly at each pixel
+        (_fresnel_exit_to_pixels), with no resampling and no propagation on
+        the detector grid; pixels outside the exit wave's angular band,
+        |u/z| > lambda/(2 du) or |v/z| > lambda/(2 dv), receive zero.
 
         Args:
             sample: Chunked atoms with species; used by the slice-integral helpers.
@@ -14567,6 +15122,19 @@ void fluor_depth_sum(const int nd, const int nb,
                 the absorption coefficient (beta / imaginary part of refractive index).
                 1.0 = physical absorption, 0.0 = no absorption, >1.0 = enhanced.
                 Defaults to 1.0.
+            multislice (bool, optional): Propagate between slices (see above).
+                The drifts use padding_mode, pad_constant and pad_factor.
+                Defaults to False (projection).
+            forward_window (bool, optional): Smooth the slice maps with the
+                Gaussian of the forward window (set_forward_window), so this
+                term and the kinematic sum share every scattering vector
+                exactly. atomic_direct_interaction sets it when both terms are
+                computed in window mode. The hand-over assumes Q_par negligible
+                across a slice, i.e. slices no thicker than h^2 / lambda; in
+                projection (multislice=False) the whole sample acts as one
+                slice, so a warning is logged when its thickness t along the
+                beam gives t lambda / h^2 > 1 (h the larger beam-grid spacing).
+                Defaults to False.
 
         Returns:
             np.ndarray: Complex64 array of shape (Nz, Ny) with the exit field sampled
@@ -14594,6 +15162,18 @@ void fluor_depth_sum(const int nd, const int nb,
         lam_A = float(self._wavelength) * 1e10
         kA = two_pi / lam_A
 
+        # The window's hand-over assumes Q_par negligible across a slice; in
+        # projection the whole sample is one slice, which needs t <~ h^2/lambda.
+        if forward_window and not multislice and thickness_A > 0.0 and self.forward_window_params() is not None:
+            h_A = float(max(du_A, dv_A))
+            ratio = thickness_A * lam_A / (h_A * h_A)
+            if ratio > 1.0:
+                self._log("normal", f"[transmission] warning: the forward window assumes Q_par negligible "
+                                    f"across a slice, and in projection the whole sample (t = {thickness_A:.4g} A "
+                                    f"along the beam) is one slice: t lambda / h^2 = {ratio:.3g} > 1 "
+                                    f"(h = {h_A:.4g} A). Pass multislice=True (tr_kwargs of "
+                                    f"atomic_direct_interaction) for slices of at most h^2 / lambda")
+
         # -------- Auto-slice selection for linear per-slice increments --------
         delta_list = None
         beta_list = None
@@ -14617,8 +15197,19 @@ void fluor_depth_sum(const int nd, const int nb,
                 )
             else:
                 n_final = int(max(1, n_slices))
-        
-        print(f"{n_final} steps used")
+            if multislice:
+                # No slice thicker than h^2 / lambda (h: beam-grid spacing).
+                h_A = float(min(du_A, dv_A))
+                n_ms = int(np.ceil(thickness_A / (h_A * h_A / lam_A)))
+                if n_ms > 2048:
+                    self._log("normal", f"[transmission] multislice: thickness/(h^2/lambda) = {n_ms} "
+                                        f"slices, capped at 2048")
+                    n_ms = 2048
+                if n_ms > n_final:
+                    n_final = n_ms
+                    edges_A, delta_list, beta_list = None, None, None   # uniform slices, recomputed
+
+        print(f"{n_final} steps used" + (" (multislice)" if multislice else ""))
         
         # -------- Build exit wave on the beam grid (projection-only multislice) --------
         if thickness_A <= 0.0:
@@ -14643,8 +15234,22 @@ void fluor_depth_sum(const int nd, const int nb,
                 # and both serialize the default stream.
                 delta_g = cp.asarray(np.stack(delta_list, axis=0))   # (nS, NyB, NzB)
                 beta_g  = cp.asarray(np.stack(beta_list,  axis=0))
+                if forward_window and self.forward_window_params() is not None:
+                    delta_g = self._window_gaussian_filter(delta_g, cp)
+                    beta_g = cp.maximum(self._window_gaussian_filter(beta_g, cp), cp.float32(0.0))
                 E = cp.asarray(self._beam_E0_map.astype(np.complex64))
+                if multislice:
+                    ms_kernel = self.build_propagation_multiplier_kernel()
+                    ds_A = np.diff(np.asarray(edges_A, dtype=np.float64))
+
+                    def _drift(F, d_A):
+                        # beam-grid arrays are (Ny, Nz): axis 0 has du, axis 1 has dv
+                        return self._angular_spectrum_propagate_gpu(
+                            F, dv_A * 1e-10, du_A * 1e-10, float(d_A) * 1e-10, ms_kernel,
+                            pad_factor=pad_factor, padding_mode=padding_mode, pad_constant=pad_constant)
                 for k in range(n_final):
+                    if multislice:
+                        E = _drift(E, 0.5 * ds_A[k] + (0.5 * ds_A[k - 1] if k > 0 else 0.0))
                     phi_k = (-kA * delta_g[k]).astype(cp.float32)
                     tau_k = cp.maximum((kA * abs_m * beta_g[k]).astype(cp.float32),
                                        cp.float32(0.0))
@@ -14652,6 +15257,8 @@ void fluor_depth_sum(const int nd, const int nb,
                     arg_k.real = -tau_k
                     arg_k.imag = phi_k
                     E = (E * cp.exp(arg_k)).astype(cp.complex64)
+                if multislice:
+                    E = _drift(E, 0.5 * ds_A[-1])
                 del delta_g, beta_g
                 E_exit = E
             else:
@@ -14659,8 +15266,23 @@ void fluor_depth_sum(const int nd, const int nb,
                     delta_list, beta_list = self._compute_beam_slice_integrals_cpu(
                         sample, stage, edges_A, kernel_radius
                     )
+                if forward_window and self.forward_window_params() is not None:
+                    delta_list = list(self._window_gaussian_filter(np.stack(delta_list, axis=0), np))
+                    beta_list = list(np.maximum(self._window_gaussian_filter(np.stack(beta_list, axis=0), np),
+                                                np.float32(0.0)))
                 E = self._beam_E0_map.astype(np.complex64)
+                if multislice:
+                    ffi_ms, lib_ms = self.compile_propagation_multiplier_cffi()
+                    ds_A = np.diff(np.asarray(edges_A, dtype=np.float64))
+
+                    def _drift(F, d_A):
+                        return np.asarray(self._angular_spectrum_propagate_cpu(
+                            F, dv_A * 1e-10, du_A * 1e-10, float(d_A) * 1e-10, lib_ms, ffi_ms,
+                            pad_factor=pad_factor, padding_mode=padding_mode, pad_constant=pad_constant),
+                            dtype=np.complex64)
                 for k in range(n_final):
+                    if multislice:
+                        E = _drift(E, 0.5 * ds_A[k] + (0.5 * ds_A[k - 1] if k > 0 else 0.0))
                     phi_k = (-kA * delta_list[k]).astype(np.float32)
                     tau_k = (kA * abs_m * beta_list[k]).astype(np.float32)
                     tau_k = np.maximum(tau_k, np.float32(0.0))
@@ -14669,7 +15291,18 @@ void fluor_depth_sum(const int nd, const int nb,
                     arg_k.imag = phi_k
                     A_k = np.exp(arg_k)
                     E = (E * A_k).astype(np.complex64)
+                if multislice:
+                    E = _drift(E, 0.5 * ds_A[-1])
                 E_exit = E
+
+        # -------- Distant detectors: single-FFT Fresnel transform on the detector pixels --------
+        # Beyond N h^2 / lambda the input chirp exp(i k r^2 / 2z) is resolved on
+        # the beam grid and the Fresnel integral is evaluated directly at each
+        # pixel (no resampling, no detector-grid propagation); nearer, the
+        # angular-spectrum route below applies.
+        far_geo = self._fresnel_far_geometry(detector, s_max_A, du_A, dv_A, NyB, NzB, lam_A)
+        if far_geo is not None:
+            return self._fresnel_exit_to_pixels(E_exit, far_geo, du_A, dv_A, NyB, NzB, lam_A, use_gpu)
 
         # -------- Resample E_exit (beam grid) to detector pixels by bilinear interpolation --------
         Ny, Nz = detector.shape
@@ -14861,24 +15494,76 @@ void fluor_depth_sum(const int nd, const int nb,
                 tr_kwargs to control each backend.
 
         Returns:
-            None. The combined complex64 field of shape (Nz, Ny) is written via
-            detector.input_pixel_values.
+            None. The complex64 field of shape (Nz, Ny) is written via
+            detector.input_pixel_values: with both terms, the field itself,
+            relative to the incident amplitude; with the kinematic term alone,
+            R0 times the field (see below).
 
-        When both terms are enabled, pass remove_forward=True in sc_kwargs so
-        the forward f0(0) term is not counted twice.
+        When both terms are enabled, the kinematic sum removes the forward
+        scattering that the transmission term already carries (remove_forward
+        defaults to True then; pass it in sc_kwargs to override). In window mode
+        (set_forward_window) the transmission maps get the window's Gaussian.
+        The kinematic term alone is returned in its far-field convention
+        (+r_e sum f exp(i Phi) R0/r, i.e. R0 times the field without the sign of
+        the Thomson factor, R0 = |r_pixel| in metres), and the transmission term
+        alone as the envelope of the carrier exp(i k x). When both are computed
+        the kinematic term is multiplied by -1/R0 and the transmission term by
+        exp(i k x_pixel), so the sum is the field itself, relative to the
+        incident amplitude, as in Eq. (coupled_total). The kinematic term then
+        also defaults to spherical_decay=True (pass it in sc_kwargs to
+        override): the kernels return R0/r per pair, so after the division by
+        R0 each pair carries its own 1/r; with spherical_decay=False every pair
+        would get the 1/R0 of the pixel seen from the lab origin. (The GPU fast
+        kernel refers R0/r to each chunk's local origin r0 when it uses one,
+        at R0 >= 1 mm, which leaves a relative amplitude error of order
+        |r0|/R0.)
         """
         Ny, Nz = detector.shape
         final_field = np.zeros((Nz, Ny), dtype=np.complex64)
 
+        # Both terms carry the forward scattering: remove it from the kinematic
+        # sum unless the caller says otherwise, and in window mode smooth the
+        # transmission maps with the same window so the two terms hand over.
+        if scattering and transmission:
+            sc_kwargs = dict(sc_kwargs or {})
+            tr_kwargs = dict(tr_kwargs or {})
+            sc_kwargs.setdefault("remove_forward", True)
+            # Each pair's own 1/r: the kernels return R0/r, and the division
+            # by R0 below leaves 1/r.
+            sc_kwargs.setdefault("spherical_decay", True)
+            if sc_kwargs["remove_forward"] and self.forward_window_params() is not None:
+                tr_kwargs.setdefault("forward_window", True)
+            # The transmission term is evaluated at the nominal pixel positions
+            # in double; refer the kinematic term's absolute phase to the same
+            # positions and wavenumber (the GPU kernels round both to float32).
+            sc_kwargs.setdefault("nominal_phase", True)
+
         # -------- Compute and combine terms --------
         if scattering:
-            sc_field = self.atomic_scattering_kinematic(
-                sample=sample,
-                detector=detector,
-                stage=stage,
-                **(sc_kwargs or {})
-            )
-            final_field += np.asarray(sc_field, dtype=np.complex64)
+            # Tells atomic_scattering_kinematic whether the transmission term
+            # carries the band its forward removal takes out.
+            self._with_transmission_term = bool(transmission)
+            try:
+                sc_field = self.atomic_scattering_kinematic(
+                    sample=sample,
+                    detector=detector,
+                    stage=stage,
+                    **(sc_kwargs or {})
+                )
+            finally:
+                self._with_transmission_term = False
+            sc_field = np.asarray(sc_field, dtype=np.complex128)
+            if transmission:
+                # The kinematic kernels return +r_e sum f exp(i Phi) (R0 / r):
+                # R0 times the field (R0 = |r_pixel| in metres), with the
+                # Thomson factor's sign left out, which intensities do not see.
+                # The transmission term is the field itself. Divide by R0 and
+                # restore the -r_e of Thomson scattering (Eq. coupled_total)
+                # so the forward scattering of the two terms is the same wave.
+                R0_m = np.sqrt(np.sum(np.asarray(detector.pixel_coordinates, dtype=np.float64) ** 2,
+                                      axis=0)).reshape(Nz, Ny) * 1e-10
+                sc_field = -sc_field / np.where(R0_m > 0, R0_m, 1.0)
+            final_field += sc_field.astype(np.complex64)
 
         if transmission:
             tx_field = self.atomic_transmission(
@@ -14887,7 +15572,16 @@ void fluor_depth_sum(const int nd, const int nb,
                 stage=stage,
                 **(tr_kwargs or {})
             )
-            final_field += np.asarray(tx_field, dtype=np.complex64)
+            tx_field = np.asarray(tx_field, dtype=np.complex128)
+            if scattering:
+                # The transmission term is the envelope of the carrier exp(i k x)
+                # (its propagator drops the carrier); the kinematic phases carry
+                # the full k (x_j + r) from the plane x = 0. Restore the carrier
+                # at each pixel, in double, so the two terms add coherently.
+                x_A = np.asarray(detector.pixel_coordinates, dtype=np.float64)[0].reshape(Nz, Ny)
+                k_A = 2.0 * np.pi / (float(self._wavelength) * 1e10)
+                tx_field = tx_field * np.exp(1j * np.mod(k_A * x_A, 2.0 * np.pi))
+            final_field += tx_field.astype(np.complex64)
 
         detector.input_pixel_values(final_field)
     # -------------------------------------
@@ -15069,12 +15763,18 @@ void fluor_depth_sum(const int nd, const int nb,
             pad_spec = ((z0, Nz2 - Nz - z0), (y0, Ny2 - Ny - y0))
             Fp = np.pad(F0, pad_spec, mode='edge')
 
-        # Spectral axes (rad/m)
+        # Spectral axes (rad/m); prop_mul_cpu reads them as contiguous float*
         k  = np.float32(2.0 * np.pi / float(self._wavelength))
-        ky = (2.0*np.pi) * np.fft.fftfreq(Ny2, d=float(dy)).astype(np.float32)
-        kz = (2.0*np.pi) * np.fft.fftfreq(Nz2, d=float(dz)).astype(np.float32)
+        ky = np.ascontiguousarray((2.0*np.pi) * np.fft.fftfreq(Ny2, d=float(dy)).astype(np.float32),
+                                  dtype=np.float32)
+        kz = np.ascontiguousarray((2.0*np.pi) * np.fft.fftfreq(Nz2, d=float(dz)).astype(np.float32),
+                                  dtype=np.float32)
 
-        Fp = np.fft.fft2(Fp)
+        # prop_mul_cpu reads the spectrum as interleaved float32 pairs, but
+        # NumPy 1.x computes fft2 in double and returns complex128, whose bytes
+        # it would misread: cast to contiguous complex64 (a no-op on NumPy 2,
+        # which keeps complex64).
+        Fp = np.ascontiguousarray(np.fft.fft2(Fp), dtype=np.complex64)
 
         # Propagator multiply in place
         lib.prop_mul_cpu(
@@ -15088,6 +15788,264 @@ void fluor_depth_sum(const int nd, const int nb,
         # Inverse FFT and center crop
         out = np.fft.ifft2(Fp)
         return out[z0:z0+Nz, y0:y0+Ny]
+
+    # -------------------------------------
+    # Expanding-grid propagation
+    @staticmethod
+    def _fit_curvature(E, d, axis, k, xp):
+        """Wavefront radius along one axis of a field: intensity-weighted fit of the local wavevector
+        Im(E* dE/dx)/|E|^2 (spectral derivative) to a + (k/R) x. Returns R in metres (inf when the
+        quadratic phase across the bright region is below 0.5 rad)."""
+        n = E.shape[axis]
+        kk = 2.0 * np.pi * xp.fft.fftfreq(n, d=d)
+        shape = [1, 1]
+        shape[axis] = n
+        kk = kk.reshape(shape)
+        dE = xp.fft.ifft(1j * kk * xp.fft.fft(E, axis=axis), axis=axis)
+        I = xp.abs(E) ** 2
+        w = I * (I > 1e-3 * I.max())
+        g = xp.imag(xp.conj(E) * dE) / xp.maximum(I, 1e-300)
+        x = ((xp.arange(n) - (n - 1) / 2.0) * d).reshape(shape)
+        x = xp.broadcast_to(x, E.shape)
+        sw = w.sum()
+        if float(sw) <= 0.0:
+            return np.inf
+        xm, gm = (w * x).sum() / sw, (w * g).sum() / sw
+        cov = (w * (x - xm) * (g - gm)).sum() / sw
+        var = (w * (x - xm) ** 2).sum() / sw
+        if float(var) <= 0.0:
+            return np.inf
+        b = float(cov / var)                        # = k / R
+        half = float(xp.sqrt(var)) * 2.0            # ~ half-width of the bright region
+        if abs(b) * half * half / 2.0 < 0.5:
+            return np.inf
+        return k / b
+
+    def propagate_expanding(self, field, dy, dz, z, max_pixels=None, n_steps=None, tol=1e-6,
+                            use_gpu=True, return_info=False):
+        """
+        Free-space propagation over z on a grid that grows with the field and keeps its number of
+        pixels (or up to max_pixels per axis): the expanding-grid mode of the propagator.
+
+        The angular-spectrum propagation of _angular_spectrum_propagate_gpu crops every (sub)step
+        back to the input grid, so light that leaves the grid is lost and the far field of the grid
+        is out of reach. Here each step uses the Fresnel scaling theorem. With the wavefront radius R
+        of the field fitted on each axis, u = E exp(-i k x^2 / 2R) is propagated over L/M on the
+        input grid, where M = 1 + L/R, and
+            E(x, z0 + L) = M^(-1/2) exp(i k x^2 / 2(R + L)) u_{L/M}(x / M)
+        on each axis: the output grid has pixels M times larger. The identity is exact in the
+        paraxial (Fresnel) approximation for any R; R is chosen to keep u smooth enough to sample: the
+        fitted wavefront radius or, on an axis that started flat, the distance from the input plane,
+        whichever leaves u with the narrower angular spectrum. The
+        transfer function is the paraxial one, exp(-i L kt^2 / 2k), with the carrier exp(ikL) removed
+        as in the other propagators; their exact exp(iL(sqrt(k^2 - kt^2) - k)) differs from it by
+        L k theta^4 / 8 (theta = kt/k), e.g. 6 mrad for theta = 1 mrad over 1 m at 17 keV. On an
+        axis whose field converges (R < 0) or is flat, M = 1 and the step is the plain paraxial one.
+        Before each step the envelope is zero-padded so that its spread over L/M (from the angle
+        holding 1 - tol of its power) stays inside, up to max_pixels; afterwards the grid is trimmed
+        to the region holding 1 - tol of the power, but not below the input size. Padding and
+        trimming change each axis by an even number of pixels, so the grid stays centred.
+
+        Since L/M < R, a scaled step reaches any distance: a field that already diverges is taken to
+        z in one step. A field without a diverging wavefront on an axis (an aperture, a waist) is
+        first stepped plainly, only as far as it still fits max_pixels on that axis, by which point
+        it has developed a curvature; the rest is then scaled. n_steps, when given, splits each
+        scaled leg geometrically into that many steps. Warnings (in info) report a step whose padding
+        was capped by max_pixels.
+
+        Args:
+            field: Complex (Nz, Ny) array.
+            dy, dz (float): Pixel size along Y and Z in metres.
+            z (float): Propagation distance in metres (> 0).
+            max_pixels (int or None): Largest number of pixels per axis (default: 4x the input).
+            n_steps (int or None): Geometric split of the scaled legs (default: one step).
+            tol (float): Power fraction allowed outside the grid, and beyond the angles used.
+            use_gpu (bool): CuPy if available.
+            return_info (bool): Also return a dict with the steps, magnifications and power.
+
+        Returns:
+            (field, dy, dz) with the new pixel sizes, or (field, dy, dz, info).
+        """
+        xp = cp if (use_gpu and cp is not None) else np
+        lam = float(self._wavelength)
+        k = 2.0 * np.pi / lam
+        E = xp.asarray(field, dtype=xp.complex128)
+        Nz0, Ny0 = int(E.shape[0]), int(E.shape[1])
+        if max_pixels is None:
+            max_pixels = 4 * max(Ny0, Nz0)
+        dy, dz, z = float(dy), float(dz), float(z)
+        p0 = float((xp.abs(E) ** 2).sum()) * dy * dz
+        info = dict(steps=[], power_in=p0)
+
+        def good_size(n, parity=None):
+            """FFT-friendly size >= n (a power of two, or 1.25 or 1.5 times one), at most max_pixels,
+            with the parity of `parity` when given (so that centred padding and trimming keep the
+            grid centre on the same point)."""
+            n = int(n)
+            m = 1 << max(0, (n - 1).bit_length())
+            for c in (m // 2 * 3 // 2, m // 4 * 5 // 2):      # 1.5 and 1.25 times a power of two
+                if n <= c < m:
+                    m = c
+            m = min(max(m, n), int(max_pixels))
+            if parity is not None and (m - parity) % 2:
+                m = m + 1 if m + 1 <= int(max_pixels) else m - 1
+            return m
+
+        def angle_extent(u, d, axis):
+            """Spatial frequency (rad/m) holding 1 - tol of the power along one axis."""
+            n = u.shape[axis]
+            P = (xp.abs(xp.fft.fft(u, axis=axis)) ** 2).sum(axis=1 - axis)
+            P = xp.fft.fftshift(P)
+            kk = xp.fft.fftshift(2.0 * np.pi * xp.fft.fftfreq(n, d=d))
+            c = xp.cumsum(P) / P.sum()
+            lo = kk[int(xp.searchsorted(c, tol / 2))]
+            hi = kk[min(int(xp.searchsorted(c, 1.0 - tol / 2)), n - 1)]
+            return float(max(abs(lo), abs(hi)))
+
+        def pad_to(u, nz, ny):
+            """Centred zero padding; the size changes are even, so the grid centre stays put."""
+            Nz, Ny = u.shape
+            nz, ny = max(nz, Nz), max(ny, Ny)
+            nz += (nz - Nz) % 2
+            ny += (ny - Ny) % 2
+            if (nz, ny) == (Nz, Ny):
+                return u
+            out = xp.zeros((nz, ny), dtype=u.dtype)
+            z0, y0 = (nz - Nz) // 2, (ny - Ny) // 2
+            out[z0:z0 + Nz, y0:y0 + Ny] = u
+            return out
+
+        def trim(u, nmin_z, nmin_y):
+            """Smallest centred window holding 1 - tol of the power on each axis (not below nmin),
+            cut symmetrically by an even number of pixels."""
+            out = u
+            for axis, nmin in ((0, nmin_z), (1, nmin_y)):
+                I = xp.abs(out) ** 2
+                n = out.shape[axis]
+                prof = I.sum(axis=1) if axis == 0 else I.sum(axis=0)
+                c = xp.cumsum(prof) / prof.sum()
+                a = int(xp.searchsorted(c, tol / 2))
+                b = int(xp.searchsorted(c, 1.0 - tol / 2))
+                half = max((n - 1) / 2.0 - a, b - (n - 1) / 2.0) + 2
+                m = min(good_size(max(nmin, int(np.ceil(2 * half))), parity=n), n)
+                m -= (n - m) % 2
+                s0 = (n - m) // 2
+                out = out[s0:s0 + m, :] if axis == 0 else out[:, s0:s0 + m]
+            return out
+
+        def coords(n, d):
+            return (xp.arange(n) - (n - 1) / 2.0) * d
+
+        def curved(R):
+            return np.isfinite(R) and R > 0
+
+        def step(E, dy, dz, L, Ry, Rz):
+            My = 1.0 + L / Ry if curved(Ry) else 1.0
+            Mz = 1.0 + L / Rz if curved(Rz) else 1.0
+            Ry_s = Ry if curved(Ry) else np.inf
+            Rz_s = Rz if curved(Rz) else np.inf
+            Nz, Ny = E.shape
+            y, zz = coords(Ny, dy)[None, :], coords(Nz, dz)[:, None]
+            u = E
+            if np.isfinite(Ry_s):
+                u = u * xp.exp(-1j * k * y ** 2 / (2.0 * Ry_s))
+            if np.isfinite(Rz_s):
+                u = u * xp.exp(-1j * k * zz ** 2 / (2.0 * Rz_s))
+            Ly, Lz = L / My, L / Mz
+            # pad the envelope for its spread over the effective distances
+            sy = Ly * angle_extent(u, dy, 1) / k
+            sz = Lz * angle_extent(u, dz, 0) / k
+            need_y = Ny + 2 * int(np.ceil(1.2 * sy / dy)) + 8
+            need_z = Nz + 2 * int(np.ceil(1.2 * sz / dz)) + 8
+            ny, nz = good_size(need_y, parity=Ny), good_size(need_z, parity=Nz)
+            capped = bool(need_y > ny or need_z > nz)
+            u = pad_to(u, nz, ny)
+            Nz, Ny = u.shape
+            ky = 2.0 * np.pi * xp.fft.fftfreq(Ny, d=dy)[None, :]
+            kz = 2.0 * np.pi * xp.fft.fftfreq(Nz, d=dz)[:, None]
+            H = xp.exp(-1j * (ky ** 2 * Ly + kz ** 2 * Lz) / (2.0 * k))
+            U = xp.fft.ifft2(xp.fft.fft2(u) * H)              # carrier exp(ikL) removed, as elsewhere
+            dy2, dz2 = My * dy, Mz * dz
+            E2 = U / np.sqrt(My * Mz)
+            if np.isfinite(Ry_s):
+                E2 = E2 * xp.exp(1j * k * coords(Ny, dy2)[None, :] ** 2 / (2.0 * (Ry_s + L)))
+            if np.isfinite(Rz_s):
+                E2 = E2 * xp.exp(1j * k * coords(Nz, dz2)[:, None] ** 2 / (2.0 * (Rz_s + L)))
+            rec = dict(L=L, Ry=float(Ry), Rz=float(Rz), My=My, Mz=Mz, Ly_eff=Ly, Lz_eff=Lz, shape=[Nz, Ny],
+                       pad_capped=capped)
+            return E2, dy2, dz2, rec
+
+        def best_R(E, d, axis, cands):
+            """Of the candidate radii (inf: none removed), the one that leaves the envelope with the
+            narrowest angular spectrum along the axis (the scaling is exact for any R; a narrow
+            envelope needs the least padding over its effective distance)."""
+            n = E.shape[axis]
+            x = coords(n, d).reshape((n, 1) if axis == 0 else (1, n))
+            best, ext = np.inf, angle_extent(E, d, axis)
+            for R in cands:
+                if not curved(R):
+                    continue
+                e = angle_extent(E * xp.exp(-1j * k * x ** 2 / (2.0 * R)), d, axis)
+                if e < ext:
+                    best, ext = R, e
+            return best
+
+        def flat_reach(E, dy, dz, Ry, Rz):
+            """Largest step over which the field still fits max_pixels on its axes without curvature."""
+            Nz, Ny = E.shape
+            reach = np.inf
+            if not curved(Ry):
+                ay = angle_extent(E, dy, 1) / k
+                if ay > 0:
+                    reach = min(reach, 0.5 * (int(max_pixels) - Ny) * dy / 1.2 / ay)
+            if not curved(Rz):
+                az = angle_extent(E, dz, 0) / k
+                if az > 0:
+                    reach = min(reach, 0.5 * (int(max_pixels) - Nz) * dz / 1.2 / az)
+            return reach
+
+        # Steps: on an axis with a diverging wavefront the scaled step reaches any distance (its
+        # effective distance L/M stays below R); an axis without one is stepped plainly, and only as
+        # far as the field still fits max_pixels there, after which it has developed a curvature.
+        # n_steps, when given, splits each scaled leg geometrically.
+        info["warnings"] = []
+        done, guard = 0.0, 0
+        # an axis that starts without a diverging wavefront (an aperture, a waist) also tries the distance
+        # from the input plane as R: diffracted waves curve about it, and with it removed the envelope is
+        # the aperture's Fourier transform, smooth and narrow (the intensity-weighted fit is dominated by
+        # the flat geometric shadow in the near field; 19 Dec, 2 um aperture at 17 keV)
+        flat0_y = not curved(self._fit_curvature(E, dy, 1, k, xp))
+        flat0_z = not curved(self._fit_curvature(E, dz, 0, k, xp))
+        while done < z * (1.0 - 1e-12):
+            guard += 1
+            if guard > 64:
+                info["warnings"].append("more than 64 steps; stopped short of z")
+                break
+            Ry = self._fit_curvature(E, dy, 1, k, xp)
+            Rz = self._fit_curvature(E, dz, 0, k, xp)
+            Ry = best_R(E, dy, 1, [Ry] + ([done] if flat0_y and done > 0 else []))
+            Rz = best_R(E, dz, 0, [Rz] + ([done] if flat0_z and done > 0 else []))
+            reach = flat_reach(E, dy, dz, Ry, Rz)
+            L = z - done
+            if n_steps and done > 0:
+                L = min(L, done * ((z / done) ** (1.0 / int(n_steps)) - 1.0))
+            L = min(L, 0.5 * reach) if np.isfinite(reach) else L
+            if L <= 0:
+                info["warnings"].append("the field fills max_pixels without a curvature to scale; stopped")
+                break
+            E, dy, dz, rec = step(E, dy, dz, L, Ry, Rz)
+            if rec["pad_capped"]:
+                info["warnings"].append(f"step {len(info['steps'])}: padding capped at max_pixels "
+                                        "(light may wrap around)")
+            E = trim(E, Nz0, Ny0)
+            rec["shape_kept"] = list(E.shape)
+            info["steps"].append(rec)
+            done += L
+        info["z_done"] = done
+        info["power_out"] = float((xp.abs(E) ** 2).sum()) * dy * dz
+        info["shape"] = list(E.shape)
+        out = E.astype(xp.complex64)
+        return (out, dy, dz, info) if return_info else (out, dy, dz)
 
     def wavefield_propagation(self, detector, optics,
                               use_gpu=True, step_max=None, pad_factor=1.0,

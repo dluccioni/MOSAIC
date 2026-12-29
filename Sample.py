@@ -724,7 +724,8 @@ class sample(logging):
             int: Atoms in the chunk. Streaming mode takes it from the chunk's
             generation or from the chunk mapping (a chunk not yet generated
             under the no-count mapping is generated); a file whose header
-            cannot be read is loaded.
+            cannot be read is loaded. With `set_custom_site_edit` the count
+            is known only once the chunk is generated, so it is generated.
         """
         if not getattr(self, "_streaming_mode", False):
             base, ext = os.path.splitext(self._default_filenames[0])
@@ -738,7 +739,8 @@ class sample(logging):
             return int(known)
         counts = getattr(self, "_streaming_geom_atom_counts", None)
         ranges = getattr(self, "_streaming_file_chunk_ranges", None)
-        if counts is not None and ranges is not None and 1 <= int(chunk_number) <= len(ranges):
+        if (counts is not None and ranges is not None and 1 <= int(chunk_number) <= len(ranges)
+                and getattr(self, "_custom_site_edit", None) is None):
             g0, g1, o0, o1 = ranges[int(chunk_number) - 1]
             return int(counts[g0:g1 + 1].sum() - o0 - (counts[g1] - o1))
         return int(np.asarray(self.load_chunk_positions(chunk_number, use_gpu=False, raw=True)).shape[0])
@@ -927,6 +929,28 @@ class sample(logging):
             mask = mask & xp.asarray(fn(positions, xp), dtype=bool)
         return mask
 
+    def site_mask(self, positions, xp=None):
+        """
+        True where points of the sample frame lie inside the sample's shape.
+
+        The test the generator applies to lattice sites (box, ellipsoid and
+        any custom shape), for points in the frame of the generated atoms
+        (box centred on ``offset``).
+
+        Args:
+            positions: (N, 3) points in the sample frame.
+            xp: Array module (np or cp); default from `positions`.
+
+        Returns:
+            (N,) boolean array on the same backend.
+        """
+        if xp is None:
+            xp = cp if (cp is not None and isinstance(positions, cp.ndarray)) else np
+        P = xp.asarray(positions, dtype=xp.float32).reshape(-1, 3)
+        shift = xp.asarray(np.asarray(self.dimensions, dtype=np.float64) * 0.5
+                           - np.asarray(self.offset, dtype=np.float64), dtype=xp.float32)
+        return self._shape_mask(P + shift, xp)
+
     def set_custom_displacement(self, disp_fn):
         """
         Displacement field applied to every generated site (single-crystal
@@ -939,9 +963,31 @@ class sample(logging):
                 transform); ``xp`` is numpy or cupy, matching ``positions``.
                 None removes the field.  Atoms are moved, never removed, so
                 a displacement with a jump across a cut plane produces a
-                stacking fault / Volterra dislocation.
+                stacking fault / Volterra dislocation (see
+                `set_custom_site_edit` to remove or add atoms).
         """
         self._custom_disp_fn = disp_fn
+
+    def set_custom_site_edit(self, edit_fn):
+        """
+        Edit applied to every streamed file chunk after its displacement.
+
+        For changes a displacement cannot make, such as the removal and
+        insertion of atoms that complete a Volterra cut (see
+        `Defects.volterra_cut_repair`), followed by a relaxation. Streaming
+        samples only; a sample on disk is edited chunk by chunk (for
+        dislocations, `Defects.finalize_dislocation_sample`).
+
+        Args:
+            edit_fn: callable ``(sites, positions, species, xp) ->
+                (positions, species)``. ``sites`` and ``positions`` are the
+                chunk's undisplaced and displaced atoms, (N, 3) float32 in
+                the frame of `set_custom_displacement` (on the device when
+                ``xp`` is cupy); ``species`` is the (N,) host array of the
+                chunk (labels or codes). The returned arrays may hold any
+                number of atoms. None removes the edit.
+        """
+        self._custom_site_edit = edit_fn
 
     def _apply_custom_displacement(self, positions, xp):
         fn = getattr(self, '_custom_disp_fn', None)
@@ -949,6 +995,56 @@ class sample(logging):
             return positions
         u = xp.asarray(fn(positions, xp), dtype=xp.float32)
         return (positions + u).astype(xp.float32)
+
+    def set_custom_species(self, mask_fn, species=None):
+        """
+        Species substitution applied during generation (disk and streaming).
+
+        Sites where ``mask_fn`` returns True take the label ``species``, for
+        example a precipitate of another element on the host lattice. It is
+        applied on disk, in streaming chunks generated on the device and in
+        those generated on the host, and a label longer than the host's
+        (e.g. 'Si' on a 'C' lattice) is written in full.
+
+        Args:
+            mask_fn: callable ``(positions, xp) -> bool array (N,)``.
+                ``positions`` is (N, 3) float32 in the sample frame (box
+                centred on ``offset``) after any custom displacement, so a
+                region defined on the undisplaced lattice must use the
+                displaced boundary; ``xp`` is numpy or cupy, matching
+                ``positions``. None removes the substitution.
+            species (str): Element label given to the selected sites.
+        """
+        if mask_fn is None:
+            self._custom_species = None
+            return
+        if species is None:
+            raise ValueError("set_custom_species needs a species label")
+        self._custom_species = (mask_fn, str(species))
+
+    def _apply_custom_species(self, positions, species, xp=np):
+        """Apply set_custom_species to one chunk; species labels or codes."""
+        cs = getattr(self, '_custom_species', None)
+        if cs is None or len(species) == 0:
+            return species
+        fn, label = cs
+        m = fn(positions, xp)
+        if cp is not None and isinstance(m, cp.ndarray):
+            m = m.get()
+        m = np.asarray(m, dtype=bool)
+        if not m.any():
+            return species
+        species = np.array(species, copy=True)
+        if species.dtype.kind in "iu":
+            code, _ = self._encode_species(np.array([label]))
+            if int(code[0]) > np.iinfo(species.dtype).max:
+                species = species.astype(np.uint16)
+            species[m] = code[0]
+        else:
+            if species.dtype.kind == "U" and species.dtype.itemsize // 4 < len(label):
+                species = species.astype(f"<U{len(label)}")
+            species[m] = label
+        return species
 
     def set_custom_shape(self, mask_fn):
         """
@@ -1091,7 +1187,7 @@ class sample(logging):
 
         self._log("normal", f"[sample] Streaming mode: {num_geom} geometric chunks mapped to {len(ranges)} file chunks")
 
-    def _generate_geometric_chunk(self, geom_idx, use_gpu=True):
+    def _generate_geometric_chunk(self, geom_idx, use_gpu=True, return_sites=False):
         """
         Generate atoms for a single geometric unit.
 
@@ -1103,19 +1199,25 @@ class sample(logging):
         Args:
             geom_idx (int): 0-based chunk index, or region index for a polycrystal.
             use_gpu (bool): Whether to use GPU acceleration. Defaults to True.
+            return_sites (bool): Also return the undisplaced sites (single
+                crystals only).
 
         Returns:
-            tuple: (positions, species) NumPy arrays for this unit.
+            tuple: (positions, species) NumPy arrays for this unit, and the
+            sites with ``return_sites``.
         """
         material = self._streaming_material
 
         if self._sample_type == "poly":
+            if return_sites:
+                raise NotImplementedError("set_custom_site_edit is for single crystals")
             return self._generate_poly_geometric_chunk(geom_idx, use_gpu=use_gpu)
         else:
             # get_atomic_data returns host arrays when return_on_gpu is False
             return self.get_atomic_data(material, self._chunk_positions[geom_idx],
                                         self._chunk_dimensions, use_gpu=use_gpu,
-                                        species_rng=self._alloy_chunk_rng(geom_idx))
+                                        species_rng=self._alloy_chunk_rng(geom_idx),
+                                        return_sites=return_sites)
 
     def _generate_poly_geometric_chunk(self, geom_idx, use_gpu=True):
         """
@@ -1284,34 +1386,50 @@ class sample(logging):
 
         # In streaming mode, use the GPU setting from sample generation, not from caller
         effective_use_gpu = getattr(self, '_streaming_use_gpu', True)
+        edit = getattr(self, '_custom_site_edit', None)
         if effective_use_gpu and (cp is not None) and self._sample_type != "poly":
             return self._generate_file_chunk_device(start_geom, end_geom, start_offset, end_offset)
 
         all_pos = []
         all_spc = []
+        all_sites = []
         for geom_idx in range(start_geom, end_geom + 1):
-            pos, spc = self._generate_geometric_chunk(geom_idx, use_gpu=effective_use_gpu)
+            out = self._generate_geometric_chunk(geom_idx, use_gpu=effective_use_gpu,
+                                                 return_sites=edit is not None)
+            pos, spc = out[0], out[1]
+            sites = out[2] if edit is not None else None
 
             if pos.shape[0] == 0:
                 continue
+            # set_custom_species, on the whole geometric chunk as the device
+            # path does
+            spc = self._apply_custom_species(
+                pos, spc, cp if (cp is not None and isinstance(pos, cp.ndarray)) else np)
 
             # Boundary geometric chunks are shared with the neighbouring file chunk
-            if geom_idx == start_geom and geom_idx == end_geom:
-                pos = pos[start_offset:end_offset]
-                spc = spc[start_offset:end_offset]
-            elif geom_idx == start_geom:
-                pos = pos[start_offset:]
-                spc = spc[start_offset:]
-            elif geom_idx == end_geom:
-                pos = pos[:end_offset]
-                spc = spc[:end_offset]
+            lo, hi = 0, pos.shape[0]
+            if geom_idx == start_geom:
+                lo = start_offset
+            if geom_idx == end_geom and end_offset is not None:
+                hi = end_offset
+            pos = pos[lo:hi]
+            spc = spc[lo:hi]
+            if sites is not None:
+                sites = sites[lo:hi]
 
             if pos.shape[0] > 0:
                 all_pos.append(pos)
                 all_spc.append(spc)
+                if sites is not None:
+                    all_sites.append(sites)
 
         if all_pos:
-            return np.concatenate(all_pos, axis=0), np.concatenate(all_spc, axis=0)
+            positions, species = np.concatenate(all_pos, axis=0), np.concatenate(all_spc, axis=0)
+            if edit is not None:
+                positions, species = edit(np.concatenate(all_sites, axis=0), positions, species, np)
+                positions = np.ascontiguousarray(np.asarray(positions, dtype=np.float32))
+                species = np.asarray(species)
+            return positions, species
         return np.zeros((0, 3), dtype=np.float32), np.array([], dtype=object)
 
     def _generate_file_chunk_device(self, start_geom, end_geom, start_offset, end_offset):
@@ -1345,14 +1463,18 @@ class sample(logging):
         offset_cp = cp.asarray(self.offset, dtype=cp.float32)
         dim_half_cp = cp.asarray(self.dimensions * 0.5, dtype=cp.float32)
 
+        edit = getattr(self, '_custom_site_edit', None)
         all_pos = []
         all_spc = []
+        all_sites = []
         for geom_idx in range(start_geom, end_geom + 1):
-            pos, mask, n_sites = self.get_atomic_data(
+            out = self.get_atomic_data(
                 material, self._chunk_positions[geom_idx], self._chunk_dimensions,
                 use_gpu=True, stream=stream, return_on_gpu=True,
                 lattice_atom_cartesian_cp=lattice_cp, offset_gpu=offset_cp,
-                dim_half_gpu=dim_half_cp)
+                dim_half_gpu=dim_half_cp, return_sites=edit is not None)
+            pos, mask, n_sites = out[0], out[1], out[2]
+            sites = out[3] if edit is not None else None
             n = int(pos.shape[0])
             if n == 0:
                 continue
@@ -1365,6 +1487,7 @@ class sample(logging):
             else:
                 spc = cp.tile(cell_codes_cp, int(n_sites))[mask].get()
             del mask
+            spc = self._apply_custom_species(pos, spc, cp)
 
             # Boundary geometric chunks are shared with the neighbouring file chunk
             lo = start_offset if geom_idx == start_geom else 0
@@ -1372,13 +1495,23 @@ class sample(logging):
             if lo > 0 or hi < n:
                 pos = pos[lo:hi]
                 spc = spc[lo:hi]
+                if sites is not None:
+                    sites = sites[lo:hi]
             if pos.shape[0] > 0:
                 all_pos.append(pos)
                 all_spc.append(spc)
+                if sites is not None:
+                    all_sites.append(sites)
 
         if all_pos:
             positions = all_pos[0] if len(all_pos) == 1 else cp.concatenate(all_pos, axis=0)
             species = np.concatenate(all_spc, axis=0)
+            if edit is not None:
+                sites = all_sites[0] if len(all_sites) == 1 else cp.concatenate(all_sites, axis=0)
+                positions, species = edit(sites, positions, species, cp)
+                del sites
+                positions = cp.asarray(positions, dtype=cp.float32)
+                species = np.asarray(species)
         else:
             positions = cp.zeros((0, 3), dtype=cp.float32)
             species = np.zeros((0,), dtype=cell_codes.dtype)
@@ -3553,7 +3686,8 @@ class sample(logging):
         lattice_atom_cartesian_cp=None,
         offset_gpu=None,
         dim_half_gpu=None,
-        species_rng=None
+        species_rng=None,
+        return_sites=False
     ):
         """
         Build atom positions and species for a single geometric chunk.
@@ -3586,6 +3720,9 @@ class sample(logging):
             species_rng (np.random.Generator | None, optional): Generator for
                 the alloy species draw of this chunk (streaming mode). None
                 uses the shared alloy generator.
+            return_sites (bool, optional): Also return the undisplaced
+                sites (after the shape cut and the centering, before
+                `set_custom_displacement`), on the backend of the positions.
 
         Returns:
             tuple:
@@ -3593,6 +3730,7 @@ class sample(logging):
                     (positions_np, species_np)
                 If ``return_on_gpu`` is True:
                     (positions_cp, mask_cp, site_count)
+                With ``return_sites`` the sites are appended.
 
         Notes:
             This method does not synchronize the provided stream; callers should
@@ -3631,11 +3769,14 @@ class sample(logging):
                 # Filter and apply center/offset
                 atomic_positions_S = atomic_positions_S[mask, :]
                 atomic_positions_S += (offset_gpu - dim_half_gpu)
+                sites_S = atomic_positions_S
                 atomic_positions_S = self._apply_custom_displacement(atomic_positions_S, cp)
 
                 if return_on_gpu:
                     # Defer host copies; caller will handle mask/species tiling
                     site_count = int(lattice_positions_cp.shape[0])
+                    if return_sites:
+                        return atomic_positions_S, mask, site_count, sites_S
                     return atomic_positions_S, mask, site_count
 
                 # Host path: bring back positions and mask, then map species on CPU
@@ -3645,6 +3786,9 @@ class sample(logging):
                 atomic_species = self._build_species(
                     material.species, int(lattice_positions_cp.shape[0]), mask_np, rng=species_rng
                 )
+                if return_sites:
+                    return (positions_np.astype(np.float32, copy=False), atomic_species,
+                            sites_S.get().astype(np.float32, copy=False))
                 return positions_np.astype(np.float32, copy=False), atomic_species
 
         # CPU branch (unchanged semantics)
@@ -3670,7 +3814,10 @@ class sample(logging):
         offset_np = self.offset.astype(np.float32)
         dim_half_np = (self.dimensions * 0.5).astype(np.float32)
         atomic_positions_S += (offset_np - dim_half_np)
+        sites_S = atomic_positions_S
         atomic_positions_S = self._apply_custom_displacement(atomic_positions_S, np)
+        if return_sites:
+            return atomic_positions_S, atomic_species, sites_S
         return atomic_positions_S, atomic_species
 
     def generate_sample_single(
@@ -3773,9 +3920,15 @@ class sample(logging):
             n = int(pos_np.shape[0])
             if n == 0:
                 return
+            spc_np = np.asarray(self._apply_custom_species(pos_np, spc_np, np))
             if buf_pos is None:
                 buf_pos = np.empty((flush_size, 3), dtype=pos_np.dtype)
-                buf_spc = np.empty((flush_size,), dtype=np.asarray(spc_np).dtype)
+                buf_spc = np.empty((flush_size,), dtype=spc_np.dtype)
+            elif not np.can_cast(spc_np.dtype, buf_spc.dtype, casting="safe"):
+                # A longer label than the buffer holds (e.g. a custom species
+                # 'Si' on a 'C' host) or a wider code: widen the buffer rather
+                # than truncate the labels written to disk.
+                buf_spc = buf_spc.astype(np.promote_types(buf_spc.dtype, spc_np.dtype))
 
             start = 0
             while start < n:
@@ -5086,13 +5239,20 @@ class sample(logging):
         def _accumulate_to_buffers(pos_np, spc_np, region_idx):
             nonlocal buf_pos, buf_spc, fill, file_chunk_index
             n = int(pos_np.shape[0])
+            if n:
+                spc_np = np.asarray(self._apply_custom_species(pos_np, spc_np, np))
             with lock:
                 done.add(int(region_idx))
                 if n == 0:
                     return
                 if buf_pos is None:
                     buf_pos = np.empty((flush_size, 3), dtype=pos_np.dtype)
-                    buf_spc = np.empty((flush_size,), dtype=np.asarray(spc_np).dtype)
+                    buf_spc = np.empty((flush_size,), dtype=spc_np.dtype)
+                elif not np.can_cast(spc_np.dtype, buf_spc.dtype, casting="safe"):
+                    # A longer label than the buffer holds (e.g. a custom
+                    # species 'Si' on a 'C' host) or a wider code: widen the
+                    # buffer rather than truncate the labels written to disk.
+                    buf_spc = buf_spc.astype(np.promote_types(buf_spc.dtype, spc_np.dtype))
 
                 start = 0
                 while start < n:

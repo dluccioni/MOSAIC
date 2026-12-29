@@ -1,0 +1,45 @@
+#------------------------------------------------------------------------------
+# theta-Al2Cu (khatyrkite), the equilibrium precipitate of Al-Cu alloys.
+# Tetragonal I4/mcm (No. 140), a = 6.067 A, c = 4.877 A; Cu on 4a (0, 0, 1/4),
+# Al on 8h (x, x+1/2, 0) with x = 0.1581.
+# Meetsma, de Boer & van Smaalen, J. Solid State Chem. 83, 370-372 (1989),
+# doi:10.1016/0022-4596(89)90188-6; COD entry 9012196.
+# Conventional cell written in P 1 with all 12 atoms listed explicitly (the
+# I4/mcm orbit of the two sites, expanded with pymatgen), so no symmetry
+# expansion is needed when the file is read. Density 4.348 g/cm3.
+# Added for the Paper I revision (Section 5.1, Al-Cu sample).
+#------------------------------------------------------------------------------
+data_Al2Cu_theta
+_chemical_name_common            'theta-Al2Cu'
+_chemical_formula_sum            'Al8 Cu4'
+_symmetry_space_group_name_H-M   'P 1'
+_symmetry_Int_Tables_number      1
+_cell_length_a                   6.067
+_cell_length_b                   6.067
+_cell_length_c                   4.877
+_cell_angle_alpha                90.0
+_cell_angle_beta                 90.0
+_cell_angle_gamma                90.0
+_cell_formula_units_Z            4
+loop_
+_symmetry_equiv_pos_as_xyz
+  'x, y, z'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+Cu1 Cu 0.0000 0.0000 0.2500 1.0
+Cu2 Cu 0.0000 0.0000 0.7500 1.0
+Cu3 Cu 0.5000 0.5000 0.2500 1.0
+Cu4 Cu 0.5000 0.5000 0.7500 1.0
+Al1 Al 0.1581 0.6581 0.0000 1.0
+Al2 Al 0.3419 0.1581 0.0000 1.0
+Al3 Al 0.6581 0.8419 0.0000 1.0
+Al4 Al 0.8419 0.3419 0.0000 1.0
+Al5 Al 0.6581 0.1581 0.5000 1.0
+Al6 Al 0.8419 0.6581 0.5000 1.0
+Al7 Al 0.1581 0.3419 0.5000 1.0
+Al8 Al 0.3419 0.8419 0.5000 1.0

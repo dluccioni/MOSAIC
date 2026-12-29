@@ -260,17 +260,19 @@ class SimulationWorker(QObject):
         detector = self.state.detector
         stage = self.state.stage
 
-        scattering_params = self._config.scattering_params or {}
         transmission_params = self._config.transmission_params or {}
 
         if hasattr(beam, 'atomic_direct_interaction'):
+            # atomic_direct_interaction takes the engines' keyword arguments as
+            # sc_kwargs / tr_kwargs (use_gpu included); the scattering_params /
+            # transmission_params keywords it was called with here no longer exist.
+            use_gpu = bool(self._config.use_gpu)
             beam.atomic_direct_interaction(
                 sample, detector, stage,
                 scattering=True,
-                scattering_params=scattering_params.get('params', [None]),
-                transmission=transmission_params.get('enabled', False),
-                transmission_params=transmission_params.get('params', [1.7, 1.0]),
-                use_gpu=self._config.use_gpu
+                sc_kwargs=dict(use_gpu=use_gpu),
+                transmission=bool(transmission_params.get('enabled', False)),
+                tr_kwargs=dict(use_gpu=use_gpu),
             )
 
         self._check_paused()

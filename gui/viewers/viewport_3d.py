@@ -968,6 +968,12 @@ class Viewport3D(QWidget):
                     color = (0.3, 0.8, 0.3, 0.6)
                     label = f"CRL (N={n_lenses})"
 
+                elif kind == 'crl stack':
+                    # CRL modelled lens by lens
+                    n_lenses = comp.get('number', 1)
+                    color = (0.2, 0.7, 0.2, 0.6)
+                    label = f"CRL stack (N={n_lenses})"
+
                 elif kind == 'aperture':
                     color = (0.8, 0.3, 0.3, 0.6)
                     label = "Aperture"
