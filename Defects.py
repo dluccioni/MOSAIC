@@ -611,7 +611,82 @@ void deposit_cic(const float* __restrict__ pts, const float* __restrict__ w, con
         for (int m = 0; m < 9; ++m) atomicAdd(&grid[cell * 9 + m], wt * w[9*i + m]);
     }
 }
+
+// Lattice steps across the cut surface (see Defects.volterra_cut_repair). One
+// record of 20 doubles per cut triangle (S0, S1, C) whose Burgers vector b has
+// a component normal to it: S0[3], e1 = S1 - S0 [3], e2 = C - S0 [3], unit
+// normal n [3], the step v [3] (+-b, with v.n = -beta < 0), beta = |b.n|,
+// e1.e1, e1.e2, e2.e2 and 1 / (e1.e1 e2.e2 - (e1.e2)^2). A site p takes the
+// step if it lies on the + side within beta of the plane (0 < h <= beta) and
+// the step meets the plane inside the triangle. Returns, per site, the first
+// triangle crossed (-1 if none) and the number crossed.
+#define TRI_TILE 64
+extern "C" __global__
+void cut_crossings(const double* __restrict__ P, const int Np,
+                   const double* __restrict__ tri, const int Nt,
+                   int* __restrict__ first, int* __restrict__ count)
+{
+    __shared__ double sh[TRI_TILE * 20];
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double px = 0.0, py = 0.0, pz = 0.0;
+    if (i < Np) { px = P[3*i]; py = P[3*i+1]; pz = P[3*i+2]; }
+    int f = -1, c = 0;
+    for (int base = 0; base < Nt; base += TRI_TILE) {
+        int n = Nt - base; if (n > TRI_TILE) n = TRI_TILE;
+        for (int k = threadIdx.x; k < n * 20; k += blockDim.x) sh[k] = tri[base * 20 + k];
+        __syncthreads();
+        if (i < Np) {
+            for (int s = 0; s < n; ++s) {
+                const double* q = sh + 20 * s;
+                double wx = px - q[0], wy = py - q[1], wz = pz - q[2];
+                double h = wx*q[9] + wy*q[10] + wz*q[11];
+                if (!(h > 0.0 && h <= q[15])) continue;
+                double t = h / q[15];
+                wx += t * q[12]; wy += t * q[13]; wz += t * q[14];
+                double d20 = wx*q[3] + wy*q[4] + wz*q[5];
+                double d21 = wx*q[6] + wy*q[7] + wz*q[8];
+                double al = (q[18]*d20 - q[17]*d21) * q[19];
+                double ga = (q[16]*d21 - q[17]*d20) * q[19];
+                if (al >= 0.0 && ga >= 0.0 && al + ga <= 1.0) {
+                    if (c == 0) f = base + s;
+                    ++c;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (i < Np) { first[i] = f; count[i] = c; }
+}
 '''
+
+
+def _cut_crossings_numpy(P, tri, tile_points=65536):
+    """CPU version of the `cut_crossings` kernel: (first, count) per site of P (N, 3)."""
+    P = np.asarray(P, dtype=np.float64).reshape(-1, 3)
+    N = P.shape[0]
+    first = np.full(N, -1, dtype=np.int32)
+    count = np.zeros(N, dtype=np.int32)
+    for p0 in range(0, N, tile_points):
+        Q = P[p0:p0 + tile_points]
+        f = first[p0:p0 + tile_points]
+        c = count[p0:p0 + tile_points]
+        for j in range(tri.shape[0]):
+            q = tri[j]
+            W = Q - q[0:3]
+            h = W @ q[9:12]
+            m = (h > 0.0) & (h <= q[15])
+            if not np.any(m):
+                continue
+            idx = np.nonzero(m)[0]
+            Wm = W[idx] + (h[idx] / q[15])[:, None] * q[12:15]
+            d20 = Wm @ q[3:6]
+            d21 = Wm @ q[6:9]
+            al = (q[18] * d20 - q[17] * d21) * q[19]
+            ga = (q[16] * d21 - q[17] * d20) * q[19]
+            hit = idx[(al >= 0.0) & (ga >= 0.0) & (al + ga <= 1.0)]
+            f[hit[c[hit] == 0]] = j
+            c[hit] += 1
+    return first, count
 
 
 def _solid_angle_numpy(R1, R2, R3):
@@ -1471,8 +1546,12 @@ class defects(logging):
 
             tmin = (cmin[ax] - p0) * inv
             tmax = (cmax[ax] - p0) * inv
-            tlow = np.minimum(tmin, tmax)
-            thigh = np.maximum(tmin, tmax)
+            # A segment with no extent along this axis puts no bound on t here (it is inside
+            # this slab for all t or for none, which `valid` below decides). With inv = 0 the
+            # bounds would be 0 and 0, which clamps t1 to 0 and drops segments that enter the
+            # box from outside.
+            tlow = np.where(nz, np.minimum(tmin, tmax), -np.inf)
+            thigh = np.where(nz, np.maximum(tmin, tmax), np.inf)
 
             t0 = np.maximum(t0, tlow)
             t1 = np.minimum(t1, thigh)
@@ -2212,6 +2291,192 @@ class defects(logging):
         mod = self._dislocation_kernels()
         return None if mod is None else mod.get_function("dislocation_displacement")
 
+    def cut_triangles(self, reference_point=None, frame_shift=None, min_normal_b=1.0e-3):
+        """
+        Cut triangles across which the displaced lattice overlaps or opens.
+
+        The field of `dislocation_displacement` jumps by the segment's Burgers
+        vector b across each triangle (S0, S1, C) of the cut surface. Where b
+        has a component normal to the triangle, the lattice displaced by the
+        field overlaps by one layer there (two atoms on one site) or opens by
+        one layer (an empty site); `volterra_cut_repair` mends both. Triangles
+        that contain b (glide) leave the lattice intact and are not returned.
+
+        Args:
+            reference_point: Optional closure point of the field, see
+                `dislocation_displacement`.
+            frame_shift: Optional (3,) offset of the network frame from the
+                frame of the sites (the field is evaluated at site + shift).
+            min_normal_b: |b.n| in Angstrom below which a triangle is taken to
+                contain b. Defaults to 1e-3.
+
+        Returns:
+            tuple: (K, 20) float64 records in the frame of the sites (layout in
+            the `cut_crossings` kernel comment) and the (K,) segment indices.
+        """
+        seg = self._dislocation_segment_records(reference_point)
+        S0 = seg[:, 0:3].copy()
+        S1 = seg[:, 3:6].copy()
+        C = seg[:, 6:9].copy()
+        B = seg[:, 9:12]
+        if frame_shift is not None:
+            sh = np.asarray(frame_shift, dtype=np.float64).reshape(1, 3)
+            S0 -= sh
+            S1 -= sh
+            C -= sh
+        e1 = S1 - S0
+        e2 = C - S0
+        N = np.cross(e1, e2)
+        An = np.linalg.norm(N, axis=1)
+        ok = An > 1.0e-12
+        n = np.zeros_like(N)
+        n[ok] = N[ok] / An[ok, None]
+        bn = np.einsum("ij,ij->i", B, n)
+        d00 = np.einsum("ij,ij->i", e1, e1)
+        d01 = np.einsum("ij,ij->i", e1, e2)
+        d11 = np.einsum("ij,ij->i", e2, e2)
+        den = d00 * d11 - d01 * d01
+        keep = ok & (np.abs(bn) > float(min_normal_b)) & (den > 0.0)
+        v = -np.sign(bn)[:, None] * B
+        rec = np.concatenate([S0, e1, e2, n, v, np.abs(bn)[:, None], d00[:, None], d01[:, None], d11[:, None],
+                              (1.0 / np.where(den > 0.0, den, 1.0))[:, None]], axis=1)
+        return np.ascontiguousarray(rec[keep]), np.nonzero(keep)[0]
+
+    @staticmethod
+    def _cull_cut_triangles(rec, lo, hi):
+        """Records of `cut_triangles` whose crossing band can hold a site of the box [lo, hi]."""
+        if rec.shape[0] == 0:
+            return rec
+        lo = np.asarray(lo, dtype=np.float64).reshape(3)
+        hi = np.asarray(hi, dtype=np.float64).reshape(3)
+        corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+        d = np.einsum("kcj,kj->kc", corners[None, :, :] - rec[:, None, 0:3], rec[:, 9:12])
+        band = (d.max(axis=1) > 0.0) & (d.min(axis=1) <= rec[:, 15])
+        V0 = rec[:, 0:3]
+        V1 = V0 + rec[:, 3:6]
+        V2 = V0 + rec[:, 6:9]
+        reach = np.linalg.norm(rec[:, 12:15], axis=1)[:, None]
+        tmin = np.minimum(np.minimum(V0, V1), V2) - reach
+        tmax = np.maximum(np.maximum(V0, V1), V2) + reach
+        box = np.all((tmin <= hi[None, :]) & (tmax >= lo[None, :]), axis=1)
+        return np.ascontiguousarray(rec[band & box])
+
+    def volterra_cut_repair(self, sites, positions, displacement_fn, site_fn=None, reference_point=None,
+                            frame_shift=None, tol=None, use_gpu=True, triangles=None):
+        """
+        Complete the Volterra construction across the cut surface.
+
+        Across each cut triangle the field jumps by b. Where b has a component
+        normal to the triangle, the displaced lattice overlaps by one layer
+        (an atom and the site one b away across the cut land on the same
+        point) or opens by one layer (an empty site between them). In the
+        crystal the cut is invisible away from the dislocation lines: the
+        Volterra construction removes or inserts that layer. Here one atom of
+        each coincident pair is removed and each opened site is filled.
+
+        Every atom decides from its own lattice site, with no neighbour
+        search, so chunks can be mended one at a time. A site s on the + side
+        of a triangle, within |b.n| of it, whose step v (= +-b, towards the
+        - side) crosses the triangle, has its partner s + v across the cut.
+        With Delta = f(s + v) - f(s), f(s) = s + u(s):
+
+        * |Delta| < tol: coincident; the atom at s is removed, its partner
+          stays.
+        * |Delta - 2 v| < tol: opened; an atom of the species of s is added
+          at f(s) + Delta / 2.
+        * anything else (within about a Burgers vector of a line, where the
+          field is not a clean jump, or a step that crosses two triangles) is
+          left to the relaxation of `finalize_dislocation_sample`.
+
+        A partner that is not a site of the sample (`site_fn` False) is
+        skipped: there the cut ends at the surface.
+
+        Args:
+            sites: (N, 3) undisplaced lattice sites, in the frame of
+                `positions`.
+            positions: (N, 3) displaced atoms, in the same order.
+            displacement_fn: Callable ``(P, xp) -> (M, 3)``, the field that
+                displaced the atoms, in the same frame (P float32; xp numpy or
+                cupy, matching P).
+            site_fn: Optional callable ``(P, xp) -> (M,) bool``, True where P
+                is a lattice site of the sample (inside its shape). None
+                treats every site as present.
+            reference_point: Optional closure point of the field, see
+                `dislocation_displacement`.
+            frame_shift: Optional (3,) network frame minus the frame of the
+                sites.
+            tol: Classification tolerance in Angstrom. Defaults to a quarter
+                of the shortest step.
+            use_gpu: Use the CUDA kernel if CuPy is available.
+            triangles: Optional records from `cut_triangles`.
+
+        Returns:
+            dict: ``keep`` (N,) bool, ``add_positions`` (K, 3), ``add_from``
+            (K,) indices of the atoms whose species the added atoms take, and
+            the counts ``removed``, ``added``, ``unresolved`` (neither
+            coincident nor open, or two triangles crossed) and ``outside``
+            (partner outside the sample).
+        """
+        on_gpu = bool(use_gpu) and (cp is not None)
+        xp = cp if on_gpu else np
+        S = xp.asarray(sites).reshape(-1, 3)
+        X = xp.asarray(positions).reshape(-1, 3)
+        N = int(S.shape[0])
+        keep = xp.ones(N, dtype=bool)
+        out = dict(keep=keep, add_positions=xp.zeros((0, 3), dtype=X.dtype),
+                   add_from=xp.zeros(0, dtype=xp.int64), removed=0, added=0, unresolved=0, outside=0)
+        if N == 0:
+            return out
+        rec = triangles if triangles is not None else self.cut_triangles(reference_point, frame_shift)[0]
+        lo = S.min(axis=0)
+        hi = S.max(axis=0)
+        if on_gpu:
+            lo, hi = cp.asnumpy(lo), cp.asnumpy(hi)
+        rec = self._cull_cut_triangles(np.asarray(rec, dtype=np.float64), lo, hi)
+        if rec.shape[0] == 0:
+            return out
+        if on_gpu:
+            kern = self._dislocation_kernels().get_function("cut_crossings")
+            S64 = cp.ascontiguousarray(S.astype(cp.float64))
+            tri = cp.asarray(rec)
+            first = cp.empty(N, dtype=cp.int32)
+            count = cp.empty(N, dtype=cp.int32)
+            threads = 128
+            kern(((N + threads - 1) // threads,), (threads,),
+                 (S64, np.int32(N), tri, np.int32(rec.shape[0]), first, count))
+            del S64
+        else:
+            first, count = _cut_crossings_numpy(S, rec)
+            tri = rec
+        multi = int((count > 1).sum())
+        cand = xp.nonzero(count == 1)[0]
+        out["unresolved"] = multi
+        if int(cand.size) == 0:
+            return out
+        v = tri[first[cand], 12:15]
+        Sp = S[cand].astype(xp.float64) + v
+        Sp32 = Sp.astype(xp.float32)
+        if site_fn is None:
+            inside = xp.ones(int(cand.size), dtype=bool)
+        else:
+            inside = xp.asarray(site_fn(Sp32, xp), dtype=bool).reshape(-1)
+        D = xp.full((int(cand.size), 3), xp.nan, dtype=xp.float64)
+        ii = xp.nonzero(inside)[0]
+        if int(ii.size):
+            Up = xp.asarray(displacement_fn(Sp32[ii], xp), dtype=xp.float64).reshape(-1, 3)
+            D[ii] = Sp[ii] + Up - X[cand[ii]].astype(xp.float64)
+        if tol is None:
+            tol = 0.25 * float(np.linalg.norm(rec[:, 12:15], axis=1).min())
+        tol = float(tol)
+        ov = inside & (xp.linalg.norm(D, axis=1) < tol)
+        op = inside & (xp.linalg.norm(D - 2.0 * v, axis=1) < tol) & ~ov
+        keep[cand[ov]] = False
+        add_from = cand[op]
+        add_pos = (X[add_from].astype(xp.float64) + 0.5 * D[op]).astype(X.dtype)
+        out.update(add_positions=add_pos, add_from=add_from, removed=int(ov.sum()), added=int(op.sum()),
+                   unresolved=multi + int((inside & ~ov & ~op).sum()), outside=int((~inside).sum()))
+        return out
+
     def _dislocation_near_field_delta(self, points, core_radius, a_grid, r_cut, nu=0.3,
                                       use_gpu=True, reference_point=None, tile_points=None):
         """
@@ -2391,6 +2656,72 @@ class defects(logging):
         return {"atoms": n_atoms, "max_displacement": umax, "segment_count": M}
 
     # Helpers used by finalize_dislocation_sample
+    def _relax_repulsive_gpu(self, sample, cuda_helpers, X, d0, steps, relax_k, relax_dt, max_cells=25_000_000):
+        """
+        Short-range repulsive relaxation of the positions X (N, 3) float32 on
+        the GPU: `steps` Jacobi iterations that push every pair closer than d0
+        apart (cuda_helpers["relax_repulsive_sorted"] on a cell list of cell
+        size d0). Returns the relaxed positions in the original order.
+
+        One cell list covers X when its bounding box needs at most max_cells
+        cells. Otherwise X is cut into slabs along the longest axis of its
+        bounding box; each slab is relaxed with the atoms within a halo of
+        steps * d0 + 1 A on either side, and only its own atoms are kept. After
+        `steps` iterations an atom has felt atoms at most steps * d0 away, so
+        the slabs reproduce the single cell list (to rounding).
+        """
+        def relax_once(Y):
+            sorted_pos, sorted_idx, cell_start, cell_end, bbmin, cell_size, nx, ny, nz = \
+                sample.build_cell_list_gpu(Y, r_cut=float(d0))
+            out_sorted = cp.empty_like(sorted_pos)
+            threads3 = 256
+            blocks3 = (int(sorted_pos.shape[0]) + threads3 - 1)//threads3
+            relax_fn = cuda_helpers["relax_repulsive_sorted"]
+            for _ in range(int(steps)):
+                relax_fn(
+                    (blocks3,), (threads3,),
+                    (sorted_pos.ravel(),
+                     cell_start.ravel(), cell_end.ravel(),
+                     bbmin.ravel(),
+                     cp.float32(cell_size),
+                     np.int32(int(nx)), np.int32(int(ny)), np.int32(int(nz)),
+                     cp.float32(float(d0)), cp.float32(float(relax_k)), cp.float32(float(relax_dt)),
+                     out_sorted.ravel(),
+                     np.int32(int(sorted_pos.shape[0])))
+                )
+                sorted_pos, out_sorted = out_sorted, sorted_pos
+            Yout = cp.empty_like(Y)
+            Yout[sorted_idx, :] = sorted_pos
+            return Yout
+
+        if X.shape[0] == 0:
+            return X.copy()
+        lo = cp.asnumpy(X.min(axis=0)).astype(np.float64)
+        hi = cp.asnumpy(X.max(axis=0)).astype(np.float64)
+        ncell = np.maximum(np.ceil((hi - lo) / max(float(d0), 1.0)), 1.0)
+        if float(np.prod(ncell)) <= float(max_cells):
+            return relax_once(X)
+        ax = int(np.argmax(hi - lo))
+        halo = float(steps) * float(d0) + 1.0
+        per_slab = max(float(max_cells) / float(np.prod(np.delete(ncell, ax))), 4.0) * float(d0)   # slab + halos
+        width = max(per_slab - 2.0 * halo, float(d0))
+        nslab = int(np.ceil((hi[ax] - lo[ax]) / width))
+        edges = lo[ax] + width * np.arange(nslab + 1)
+        edges[-1] = hi[ax] + 1.0
+        out = X.copy()
+        xa = X[:, ax]
+        for s in range(nslab):
+            e0, e1 = float(edges[s]), float(edges[s + 1])
+            sel = cp.where((xa >= e0 - halo) & (xa < e1 + halo))[0]
+            if sel.size == 0:
+                continue
+            Ynew = relax_once(X[sel])
+            own = (X[sel, ax] >= e0) & (X[sel, ax] < e1)
+            out[sel[own]] = Ynew[own]
+            del Ynew, own, sel
+            cp.get_default_memory_pool().free_all_blocks()
+        return out
+
     def _nearest_neighbor_distance_from_crystal(self, crystal):
         """
         Estimate nearest-neighbor distance from the crystal structure.
@@ -2531,13 +2862,154 @@ class defects(logging):
             out_sorted[3*i+1] = yi + dt * dy_acc;
             out_sorted[3*i+2] = zi + dt * dz_acc;
         }'''
+        # Kernel 3: flag every atom that has a partner closer than r_merge with a smaller
+        # (global) index, so that one atom of each coincident pair (or cluster) is kept.
+        src_merge = r'''
+        extern "C" __global__
+        void flag_coincident_sorted(
+            const float* __restrict__ pos_sorted,   // (N,3)
+            const long long* __restrict__ gidx,     // (N,) global index of each sorted atom
+            const int*   __restrict__ cell_start,
+            const int*   __restrict__ cell_end,
+            const float* __restrict__ bbox_min,
+            const float  cell_size,
+            const int nx, const int ny, const int nz,
+            const float r2_merge,
+            unsigned char* __restrict__ flag_sorted,
+            const int N)
+        {
+            int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i >= N) return;
+            float xi = pos_sorted[3*i+0], yi = pos_sorted[3*i+1], zi = pos_sorted[3*i+2];
+            long long gi = gidx[i];
+            int cx = (int)floorf((xi - bbox_min[0]) / cell_size);
+            int cy = (int)floorf((yi - bbox_min[1]) / cell_size);
+            int cz = (int)floorf((zi - bbox_min[2]) / cell_size);
+            if (cx < 0) cx = 0; else if (cx >= nx) cx = nx-1;
+            if (cy < 0) cy = 0; else if (cy >= ny) cy = ny-1;
+            if (cz < 0) cz = 0; else if (cz >= nz) cz = nz-1;
+            unsigned char f = 0;
+            for (int dzc=-1; dzc<=1 && !f; ++dzc){
+                int zc = cz + dzc; if (zc < 0 || zc >= nz) continue;
+                for (int dyc=-1; dyc<=1 && !f; ++dyc){
+                    int yc = cy + dyc; if (yc < 0 || yc >= ny) continue;
+                    for (int dxc=-1; dxc<=1 && !f; ++dxc){
+                        int xc = cx + dxc; if (xc < 0 || xc >= nx) continue;
+                        int cid = zc*(nx*ny) + yc*nx + xc;
+                        for (int j = cell_start[cid]; j < cell_end[cid]; ++j){
+                            if (j == i) continue;
+                            float dx = xi - pos_sorted[3*j+0], dy = yi - pos_sorted[3*j+1], dz = zi - pos_sorted[3*j+2];
+                            if (dx*dx + dy*dy + dz*dz < r2_merge && gidx[j] < gi){ f = 1; break; }
+                        }
+                    }
+                }
+            }
+            flag_sorted[i] = f;
+        }'''
+        # Kernel 1b (19 Dec): the same flag by the true distance to each segment (the midpoint sphere of kernel 1,
+        # of radius rcut + half the length, flags far more than the near-core atoms around long segments)
+        src_flag2 = r'''
+        extern "C" __global__
+        void flag_near_segments_exact(const float* __restrict__ X,     // (M,3)
+                                      const double* __restrict__ S0,   // (Ns,3)
+                                      const double* __restrict__ S1,   // (Ns,3)
+                                      const int Ns,
+                                      const double rcut,
+                                      unsigned char* __restrict__ mask,
+                                      const int M)
+        {
+            int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i >= M) return;
+            double xi = X[3*i+0], yi = X[3*i+1], zi = X[3*i+2];
+            double r2 = rcut * rcut;
+            unsigned char f = 0;
+            for (int s = 0; s < Ns; ++s){
+                double ax = S0[3*s+0], ay = S0[3*s+1], az = S0[3*s+2];
+                double ex = S1[3*s+0] - ax, ey = S1[3*s+1] - ay, ez = S1[3*s+2] - az;
+                double wx = xi - ax, wy = yi - ay, wz = zi - az;
+                double L2 = ex*ex + ey*ey + ez*ez;
+                double t = (L2 > 0.0) ? (wx*ex + wy*ey + wz*ez) / L2 : 0.0;
+                t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+                double dx = wx - t*ex, dy = wy - t*ey, dz = wz - t*ez;
+                if (dx*dx + dy*dy + dz*dz <= r2){ f = 1; break; }
+            }
+            mask[i] = f;
+        }'''
         mod_flag  = hardware.raw_module(src_flag)
+        mod_flag2 = hardware.raw_module(src_flag2)
         mod_relax = hardware.raw_module(src_relax)
+        mod_merge = hardware.raw_module(src_merge)
         self._cleanup_cuda = {
             "flag_near_segments": mod_flag.get_function("flag_near_segments"),
+            "flag_near_segments_exact": mod_flag2.get_function("flag_near_segments_exact"),
             "relax_repulsive_sorted": mod_relax.get_function("relax_repulsive_sorted"),
+            "flag_coincident_sorted": mod_merge.get_function("flag_coincident_sorted"),
         }
         return self._cleanup_cuda
+
+    def _merge_coincident(self, sample, cuda_helpers, X, r_merge, max_cells=25_000_000, cell=None):
+        """
+        Keep mask (N,) of X (N, 3) float32 that drops one atom of every pair closer than r_merge.
+
+        Of each coincident pair (or cluster) the atom with the smallest index is kept. On the GPU (cupy X) a
+        cell list of cell size `cell` (default max(r_merge, 1 A); at least r_merge) is used, in slabs with a halo
+        of r_merge + 1 A along the longest axis when one list would need more than max_cells cells (the result is
+        that of one list); on the CPU a k-d tree.
+        """
+        N = int(X.shape[0])
+        r_merge = float(r_merge)
+        if cp is None or not isinstance(X, cp.ndarray):
+            from scipy.spatial import cKDTree
+            keep = np.ones(N, dtype=bool)
+            if N:
+                pairs = cKDTree(np.asarray(X, dtype=np.float64)).query_pairs(r_merge, output_type="ndarray")
+                if len(pairs):
+                    keep[np.maximum(pairs[:, 0], pairs[:, 1])] = False
+            return keep
+        keep = cp.ones(N, dtype=bool)
+        if N == 0:
+            return keep
+        fn = cuda_helpers["flag_coincident_sorted"]
+        cell = max(r_merge, 1.0) if cell is None else max(float(cell), r_merge)
+
+        def flag_once(Y, g):
+            sorted_pos, sorted_idx, cell_start, cell_end, bbmin, cell_size, nx, ny, nz = \
+                sample.build_cell_list_gpu(Y, r_cut=cell)
+            gs = cp.ascontiguousarray(g[sorted_idx].astype(cp.int64))
+            fl = cp.zeros(int(sorted_pos.shape[0]), dtype=cp.uint8)
+            th = 256
+            fn(((int(sorted_pos.shape[0]) + th - 1) // th,), (th,),
+               (sorted_pos.ravel(), gs, cell_start.ravel(), cell_end.ravel(), bbmin.ravel(), cp.float32(cell_size),
+                np.int32(int(nx)), np.int32(int(ny)), np.int32(int(nz)), cp.float32(r_merge * r_merge), fl,
+                np.int32(int(sorted_pos.shape[0]))))
+            out = cp.zeros(int(Y.shape[0]), dtype=cp.uint8)
+            out[sorted_idx] = fl
+            return out
+
+        lo = cp.asnumpy(X.min(axis=0)).astype(np.float64)
+        hi = cp.asnumpy(X.max(axis=0)).astype(np.float64)
+        ncell = np.maximum(np.ceil((hi - lo) / cell), 1.0)
+        gall = cp.arange(N, dtype=cp.int64)
+        if float(np.prod(ncell)) <= float(max_cells):
+            return flag_once(X, gall) == 0
+        ax = int(np.argmax(hi - lo))
+        halo = r_merge + 1.0
+        per_slab = max(float(max_cells) / float(np.prod(np.delete(ncell, ax))), 4.0) * cell
+        width = max(per_slab - 2.0 * halo, cell)
+        nslab = int(np.ceil((hi[ax] - lo[ax]) / width))
+        edges = lo[ax] + width * np.arange(nslab + 1)
+        edges[-1] = hi[ax] + 1.0
+        xa = X[:, ax]
+        for s in range(nslab):
+            e0, e1 = float(edges[s]), float(edges[s + 1])
+            sel = cp.where((xa >= e0 - halo) & (xa < e1 + halo))[0]
+            if sel.size == 0:
+                continue
+            fl = flag_once(X[sel], gall[sel])
+            own = (X[sel, ax] >= e0) & (X[sel, ax] < e1)
+            keep[sel[own]] = fl[own] == 0
+            del fl, own, sel
+        return keep
 
     def finalize_dislocation_sample(self,
                                     crystal,
@@ -2553,25 +3025,46 @@ class defects(logging):
                                     relax_k=0.5,
                                     use_gpu=True,
                                     dtype=np.float32,
-                                    force=False):
+                                    force=False,
+                                    max_cells=25_000_000,
+                                    repair_cut=True,
+                                    displacement_fn=None,
+                                    site_fn=None,
+                                    reference_point=None,
+                                    frame_shift=None,
+                                    merge_radius=None):
         """
         Finalize a dislocation sample: reset near-core atoms to the direct
-        segment displacement and relax overlaps.
+        segment displacement, mend the lattice across the cut surface, merge
+        coincident atoms and relax overlaps.
 
         Per chunk:
             1. Flag atoms within `near_factor * core_radius` of any segment
-               (midpoint sphere test).
+               (distance to the segment).
             2. If `pristine_sample` is given, reset the flagged atoms to
-               X = Xref + u with u from `dislocation_displacement`, which
-               removes the interpolation error of a grid field near the cores.
-            3. Run `relax_steps` iterations of a short-range repulsive
+               X = Xref + u with u from `dislocation_displacement` (or
+               `displacement_fn`), which removes the interpolation error of a
+               grid field near the cores.
+            3. If `pristine_sample` is given and `repair_cut` is True, complete
+               the Volterra construction (`volterra_cut_repair`): where the
+               Burgers vector has a component normal to the cut surface, one
+               atom of each pair the cut puts on one site is removed and each
+               site it opens is filled, so the crystal is continuous across
+               the cut away from the lines. The chunk's atom count changes.
+            4. Merge the atoms closer than `merge_radius` (default a quarter of
+               the nearest-neighbour distance): of each such pair the first is
+               kept. After step 3 these are the few pairs where a lattice step
+               crosses two cut triangles; without a pristine sample, all the
+               pairs the cut puts on one site within a chunk.
+            5. Run `relax_steps` iterations of a short-range repulsive
                relaxation towards the nearest-neighbour distance of `crystal`.
 
         Args:
             crystal: Crystal object used for the nearest-neighbour distance.
             deformed_sample: Sample object with deformed atomic positions.
-            pristine_sample: Optional pristine sample for the near-core reset.
-                If None, near-core positions are not recomputed.
+            pristine_sample: Optional pristine sample (the undisplaced sites,
+                chunk by chunk in the order of `deformed_sample`) for the
+                near-core reset and the cut repair. If None, neither is done.
             output_directory: Directory for output files. If None, uses
                 self.directory.
             mu: Accepted for API compatibility; the displacement depends on
@@ -2588,6 +3081,38 @@ class defects(logging):
             dtype: NumPy dtype for output arrays. Defaults to np.float32.
             force: If True, run even if the same finalisation is already
                 recorded on the sample. Defaults to False.
+            max_cells: Largest cell list (cells of the nearest-neighbour
+                distance) built at once on the GPU. A chunk whose bounding box
+                needs more is relaxed in slabs along its longest axis, each with
+                a halo of relax_steps nearest-neighbour distances (plus 1 A), so
+                that the result equals that of one cell list. Defaults to 2.5e7.
+            repair_cut: Mend the lattice across the cut surface (step 3).
+                Defaults to True; needs `pristine_sample`.
+            displacement_fn: Optional callable ``(P, xp) -> (M, 3)``, the field
+                that displaced the sample, in its frame (P float32, xp numpy
+                or cupy). Defaults to `dislocation_displacement` with
+                `core_radius`, `nu`, `reference_point` and `frame_shift`.
+            site_fn: Optional callable ``(P, xp) -> (M,) bool`` telling which
+                points are lattice sites of the sample (inside its shape).
+                Defaults to the shape of `deformed_sample` (box or ellipsoid;
+                a custom shape function is not stored with a sample and must
+                be passed here).
+            reference_point: Optional closure point of the field, see
+                `dislocation_displacement`.
+            frame_shift: Optional (3,) network frame minus the sample frame,
+                for a network imported in other coordinates than the sample
+                (the field is evaluated at position + shift).
+            merge_radius: Distance in Angstrom below which two atoms are
+                merged (step 4). Defaults to a quarter of the nearest-neighbour
+                distance; 0 skips the step.
+
+        Returns:
+            dict: totals over the chunks: ``atoms_in``, ``atoms_out``,
+            ``near_core_reset``, the cut repair's ``removed``, ``added``,
+            ``unresolved`` and ``outside`` (see `volterra_cut_repair`), the
+            atoms ``merged`` in step 4, and
+            the relaxation's moves (``moved_gt_0p01_A``, ``moved_gt_0p1_A``,
+            ``moved_gt_0p5_A``, ``max_move_A``; GPU path only).
 
         Raises:
             RuntimeError: If the network has not been imported, or the same
@@ -2606,13 +3131,28 @@ class defects(logging):
             raise ValueError("nu must be in (0, 0.5)")
         a = float(core_radius)
         near_rcut = float(near_factor) * a
+        shift = None if frame_shift is None else np.asarray(frame_shift, dtype=np.float64).reshape(3)
 
-        # Dislocation arrays (kept in float32 for GPU)
-        MID = np.asarray(self._opendis_mids, dtype=np.float32)
+        # Dislocation arrays (kept in float32 for GPU), in the sample frame
+        MID = np.asarray(self._opendis_mids, dtype=np.float64)
+        if shift is not None:
+            MID = MID - shift
+        MID = MID.astype(np.float32)
         HL  = np.asarray(self._opendis_halfL, dtype=np.float32)
+        SEG0 = np.asarray(self._opendis_S0, dtype=np.float64)
+        SEG1 = np.asarray(self._opendis_S1, dtype=np.float64)
+        if shift is not None:
+            SEG0 = SEG0 - shift
+            SEG1 = SEG1 - shift
         Ns = int(MID.shape[0])
         if Ns == 0:
             raise ValueError("No dislocation segments loaded.")
+
+        d0 = self._nearest_neighbor_distance_from_crystal(crystal)
+        r_merge = 0.25 * float(d0) if merge_radius is None else float(merge_radius)
+        repair = bool(repair_cut) and pristine_sample is not None
+        if repair_cut and pristine_sample is None:
+            self._log("normal", "finalize_dislocation_sample: the cut repair needs the pristine sample; skipped")
 
         params = {
             "segment_count": Ns,
@@ -2620,14 +3160,54 @@ class defects(logging):
             "nu": nu,
             "near_factor": float(near_factor),
             "near_core_reset": pristine_sample is not None,
+            "cut_repair": repair,
+            "merge_radius": r_merge,
             "relax_steps": int(relax_steps),
             "relax_dt": float(relax_dt),
             "relax_k": float(relax_k),
         }
         _check_modification(deformed_sample, out_dir, "dislocation_finalize", params, force)
 
-        # Relaxation target spacing from crystal
-        d0 = self._nearest_neighbor_distance_from_crystal(crystal)
+        if displacement_fn is None:
+            def displacement_fn(P, xp):
+                Q = P if shift is None else P.astype(xp.float64) + xp.asarray(shift)
+                return self.dislocation_displacement(Q, use_gpu=(xp is not np), core_radius=a, nu=nu,
+                                                     reference_point=reference_point)
+        if site_fn is None:
+            site_fn = deformed_sample.site_mask
+        tri = self.cut_triangles(reference_point, frame_shift=shift)[0] if repair else None
+
+        stats = dict(atoms_in=0, atoms_out=0, near_core_reset=0, removed=0, added=0, unresolved=0, outside=0,
+                     merged=0, moved_gt_0p01_A=0, moved_gt_0p1_A=0, moved_gt_0p5_A=0, max_move_A=0.0)
+
+        def _repair(X, Sref, spc, xp):
+            """Cut repair of one chunk: (positions, species) with the removed and added atoms."""
+            rep = self.volterra_cut_repair(Sref, X, displacement_fn, site_fn=site_fn, use_gpu=(xp is not np),
+                                           triangles=tri)
+            for key in ("removed", "added", "unresolved", "outside"):
+                stats[key] += int(rep[key])
+            if rep["removed"] == 0 and rep["added"] == 0:
+                return X, spc
+            keep = rep["keep"]
+            add_from = rep["add_from"]
+            keep_np = cp.asnumpy(keep) if (cp is not None and isinstance(keep, cp.ndarray)) else np.asarray(keep)
+            from_np = (cp.asnumpy(add_from) if (cp is not None and isinstance(add_from, cp.ndarray))
+                       else np.asarray(add_from))
+            spc = np.asarray(spc)
+            X = xp.concatenate([X[keep], rep["add_positions"].astype(X.dtype)], axis=0)
+            spc = np.concatenate([spc[keep_np], spc[from_np]], axis=0)
+            return X, spc
+
+        def _merge(X, spc, helpers):
+            if r_merge <= 0.0 or int(X.shape[0]) == 0:
+                return X, spc
+            keep = self._merge_coincident(deformed_sample, helpers, X, r_merge, max_cells=max_cells, cell=float(d0))
+            keep_np = cp.asnumpy(keep) if (cp is not None and isinstance(keep, cp.ndarray)) else np.asarray(keep)
+            n = int((~keep_np).sum())
+            if n == 0:
+                return X, spc
+            stats["merged"] += n
+            return X[keep], np.asarray(spc)[keep_np]
 
         gpu_ok = bool(use_gpu and (cp is not None))
         if gpu_ok:
@@ -2639,6 +3219,7 @@ class defects(logging):
         if gpu_ok:
             cuda_helpers = self._ensure_cuda_helpers_for_cleanup()
             MIDg = cp.asarray(MID); HLg = cp.asarray(HL)
+            S0g = cp.ascontiguousarray(cp.asarray(SEG0)); S1g = cp.ascontiguousarray(cp.asarray(SEG1))
 
         # Adaptive GPU batch size to prevent OOM
         def _gpu_batch_cap(default_cap=500000):
@@ -2666,78 +3247,94 @@ class defects(logging):
                 flags = cp.empty((M,), dtype=cp.uint8)
                 threads = 256
                 blocks = (M + threads - 1)//threads
-                cuda_helpers["flag_near_segments"](
+                cuda_helpers["flag_near_segments_exact"](
                     (blocks,), (threads,),
-                    (Xg.astype(cp.float32).ravel(),
-                    MIDg.ravel(), HLg.ravel(),
+                    (cp.ascontiguousarray(Xg.astype(cp.float32)).ravel(),
+                    S0g.ravel(), S1g.ravel(),
                     np.int32(Ns),
-                    cp.float32(near_rcut),
+                    np.float64(near_rcut),
                     flags, np.int32(M))
                 )
                 near_idx = cp.where(flags != 0)[0]
+                stats["atoms_in"] += M
 
                 # Reset flagged atoms to Xref + u(Xref) from the segment formula
-                if pristine_sample is not None and near_idx.size > 0:
-                    pos_refnp = pristine_sample.load_chunk_positions(k+1, use_gpu=False, raw=True)
-                    near_idxnp = near_idx.get()
+                Sref = None
+                if pristine_sample is not None:
+                    Sref = cp.asarray(pristine_sample.load_chunk_positions(k+1, use_gpu=True, raw=True),
+                                      dtype=cp.float32)
+                    if int(Sref.shape[0]) != M:
+                        raise ValueError(f"chunk {k+1}: the pristine sample has {int(Sref.shape[0])} atoms, "
+                                         f"the deformed one {M}")
+                if Sref is not None and near_idx.size > 0:
+                    stats["near_core_reset"] += int(near_idx.size)
                     BATCH = _gpu_batch_cap()
-                    for s0 in range(0, near_idxnp.size, BATCH):
-                        s1 = min(near_idxnp.size, s0 + BATCH)
-                        idx_slice = near_idxnp[s0:s1]
-                        Xref_sel = cp.asarray(pos_refnp[idx_slice, :], dtype=cp.float32)
-                        Uout = self.dislocation_displacement(Xref_sel, use_gpu=True,
-                                                             core_radius=a, nu=nu)
-                        Xg[cp.asarray(idx_slice), :] = Xref_sel + Uout
+                    for s0 in range(0, int(near_idx.size), BATCH):
+                        idx_slice = near_idx[s0:s0 + BATCH]
+                        Xref_sel = Sref[idx_slice, :]
+                        Uout = cp.asarray(displacement_fn(Xref_sel, cp), dtype=cp.float32)
+                        Xg[idx_slice, :] = (Xref_sel + Uout).astype(Xg.dtype)
 
-                # GPU relaxation via cell list
-                sorted_pos, sorted_idx, cell_start, cell_end, bbmin, cell_size, nx, ny, nz = \
-                    deformed_sample.build_cell_list_gpu(Xg.astype(cp.float32), r_cut=float(d0))
+                # Mend the lattice across the cut surface (removes and adds atoms)
+                Xg = Xg.astype(cp.float32)
+                if repair:
+                    Xg, spcnp = _repair(Xg, Sref, spcnp, cp)
+                del Sref
+                Xg, spcnp = _merge(Xg, spcnp, cuda_helpers)
 
-                out_sorted = cp.empty_like(sorted_pos)
-                threads3 = 256
-                blocks3 = (int(sorted_pos.shape[0]) + threads3 - 1)//threads3
-                relax_fn = cuda_helpers["relax_repulsive_sorted"]
-                for _ in range(int(relax_steps)):
-                    relax_fn(
-                        (blocks3,), (threads3,),
-                        (sorted_pos.ravel(),
-                        cell_start.ravel(), cell_end.ravel(),
-                        bbmin.ravel(),
-                        cp.float32(cell_size),
-                        np.int32(int(nx)), np.int32(int(ny)), np.int32(int(nz)),
-                        cp.float32(float(d0)), cp.float32(float(relax_k)), cp.float32(float(relax_dt)),
-                        out_sorted.ravel(),
-                        np.int32(int(sorted_pos.shape[0])))
-                    )
-                    sorted_pos, out_sorted = out_sorted, sorted_pos
-
-                pos_out = cp.empty_like(Xg)
-                pos_out[sorted_idx, :] = sorted_pos
+                # GPU relaxation via cell list (in halo'd slabs when one grid would be too large)
+                pos_out = self._relax_repulsive_gpu(deformed_sample, cuda_helpers, Xg, float(d0),
+                                                    int(relax_steps), float(relax_k), float(relax_dt),
+                                                    max_cells=max_cells)
+                mv = cp.linalg.norm(pos_out - Xg, axis=1)
+                for e, key in ((0.01, "moved_gt_0p01_A"), (0.1, "moved_gt_0p1_A"), (0.5, "moved_gt_0p5_A")):
+                    stats[key] += int((mv > e).sum())
+                if mv.size:
+                    stats["max_move_A"] = max(stats["max_move_A"], float(mv.max()))
+                del mv, Xg
                 posnp = pos_out.get()
+                del pos_out
 
             else:
                 posnp = np.asarray(deformed_sample.load_chunk_positions(k+1, use_gpu=False, raw=True), dtype=np.float32)
                 spcnp = deformed_sample.load_chunk_species(k+1, use_gpu=False)
                 M = int(posnp.shape[0])
 
-                # Streaming midpoint test, one segment at a time
+                # Distance to each segment, one segment at a time
                 near_mask = np.zeros(M, dtype=bool)
+                P64 = posnp.astype(np.float64)
                 for s in range(Ns):
-                    rad = near_rcut + HL[s]
-                    d = posnp - MID[s]
-                    dist2 = (d[:, 0]*d[:, 0] + d[:, 1]*d[:, 1] + d[:, 2]*d[:, 2])
-                    near_mask |= (dist2 <= rad*rad)
+                    e = SEG1[s] - SEG0[s]
+                    w = P64 - SEG0[s]
+                    L2 = float(e @ e)
+                    t = np.clip((w @ e) / L2, 0.0, 1.0) if L2 > 0.0 else np.zeros(M)
+                    d = w - t[:, None] * e
+                    near_mask |= (np.einsum("ij,ij->i", d, d) <= near_rcut * near_rcut)
+                del P64
 
-                if pristine_sample is not None and np.any(near_mask):
-                    Xref_all = np.asarray(pristine_sample.load_chunk_positions(k+1, use_gpu=False, raw=True), dtype=np.float32)
+                stats["atoms_in"] += M
+                Xref_all = None
+                if pristine_sample is not None:
+                    Xref_all = np.asarray(pristine_sample.load_chunk_positions(k+1, use_gpu=False, raw=True),
+                                          dtype=np.float32)
+                    if Xref_all.shape[0] != M:
+                        raise ValueError(f"chunk {k+1}: the pristine sample has {Xref_all.shape[0]} atoms, "
+                                         f"the deformed one {M}")
+                if Xref_all is not None and np.any(near_mask):
                     idx_all = np.flatnonzero(near_mask)
+                    stats["near_core_reset"] += int(idx_all.size)
                     for s0 in range(0, idx_all.size, CPU_BATCH):
                         s1 = min(idx_all.size, s0 + CPU_BATCH)
                         idx_slice = idx_all[s0:s1]
                         Xsel = Xref_all[idx_slice, :]
-                        Usel = self.dislocation_displacement(Xsel, use_gpu=False,
-                                                             core_radius=a, nu=nu)
+                        Usel = np.asarray(displacement_fn(Xsel, np), dtype=np.float32)
                         posnp[idx_slice, :] = Xsel + Usel
+
+                # Mend the lattice across the cut surface (removes and adds atoms)
+                if repair:
+                    posnp, spcnp = _repair(posnp, Xref_all, spcnp, np)
+                    posnp = np.asarray(posnp, dtype=np.float32)
+                posnp, spcnp = _merge(posnp, spcnp, None)
 
                 # CPU relaxation on a cell hash
                 cs = float(d0)
@@ -2767,11 +3364,16 @@ class defects(logging):
                                         disp[ii] += s * r
                     posnp += relax_dt * disp
 
+            stats["atoms_out"] += int(posnp.shape[0])
             deformed_sample.write_chunk_positions(posnp.astype(dtype, copy=False), k+1, override_directory=out_dir)
-            deformed_sample.write_chunk_species(spcnp, k+1, override_directory=out_dir)
+            # one-byte codes, with the label table written to out_dir's metadata below (labels written into another
+            # directory take 8 bytes per atom and slow every later read down)
+            spc_codes, _ = deformed_sample._encode_species(np.asarray(spcnp))
+            deformed_sample.write_chunk_species(spc_codes, k+1, override_directory=out_dir)
 
         _record_modification(deformed_sample, out_dir, "dislocation_finalize", params)
         deformed_sample.write_sample_metadata(override_directory=out_dir)
+        return stats
 
     def visualize_dislocation_network(
         self,
